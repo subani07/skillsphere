@@ -1429,7 +1429,7 @@ const App = {
 
         <div class="row-between" style="margin:0 0 0.8rem;flex-wrap:wrap;gap:0.6rem">
           <h2 style="font-size:1.12rem;margin:0">Top Complementary Teammates (${teammates.length})</h2>
-          <input class="input" style="min-width:220px" placeholder="Filter matches by name or skill..."
+          <input class="input" style="min-width:min(220px, 100%);flex:1 1 200px" placeholder="Filter matches by name or skill..."
             oninput="App.filterMatchCards(this.value)" />
         </div>
         <div class="grid-2" id="matchmaker-teammates-grid" style="margin-bottom:1.8rem">
@@ -1586,7 +1586,7 @@ const App = {
       </div>
 
       <div class="filter-bar">
-        <input class="input" style="flex:1;min-width:210px" id="proj-search" placeholder="Search projects, tech stack, or category..." value="${esc(q)}"
+        <input class="input" style="flex:1 1 200px;min-width:min(210px, 100%)" id="proj-search" placeholder="Search projects, tech stack, or category..." value="${esc(q)}"
           onkeydown="if(event.key==='Enter') App.applyMarketplaceFilters()" />
         <select class="select" id="proj-status" onchange="App.applyMarketplaceFilters()">
           <option value="">All Statuses</option>
@@ -1709,7 +1709,7 @@ const App = {
               <h1 style="margin:0 0 0.35rem;font-size:1.5rem">${esc(p.title)}</h1>
               <p style="margin:0;color:#334155;font-size:0.92rem">${esc(p.description)}</p>
             </div>
-            <div style="min-width:230px">
+            <div style="min-width:min(230px, 100%);flex:1 1 220px">
               <div class="row-between" style="font-size:0.82rem;font-weight:700;margin-bottom:0.3rem">
                 <span>Overall Progress</span><span id="ws-progress-label">${p.progress}%</span>
               </div>
@@ -1831,9 +1831,9 @@ const App = {
           </div>
           ${
             isMember
-              ? `<form style="display:flex;gap:0.45rem;margin-top:0.7rem" onsubmit="event.preventDefault(); App.addMilestone(${p.id}, this)">
-                  <input class="input" name="title" placeholder="New milestone..." required style="flex:1" />
-                  <input class="input" name="target_date" type="date" style="width:140px" />
+              ? `<form style="display:flex;gap:0.45rem;margin-top:0.7rem;flex-wrap:wrap" onsubmit="event.preventDefault(); App.addMilestone(${p.id}, this)">
+                  <input class="input" name="title" placeholder="New milestone..." required style="flex:1 1 160px;min-width:0" />
+                  <input class="input" name="target_date" type="date" style="width:140px;max-width:100%" />
                   <button class="btn btn-primary btn-sm" type="submit">Add</button>
                 </form>`
               : ""
@@ -2565,7 +2565,7 @@ const App = {
         </div>
       </div>
       <div class="filter-bar">
-        <input class="input" style="flex:1;min-width:220px" id="stu-search" placeholder="Search by name, major, university, or skill..." value="${esc(q)}"
+        <input class="input" style="flex:1 1 200px;min-width:min(220px, 100%)" id="stu-search" placeholder="Search by name, major, university, or skill..." value="${esc(q)}"
           onkeydown="if(event.key==='Enter') App.applyStudentFilters()" />
         <select class="select" id="stu-cat" onchange="App.applyStudentFilters()">
           <option value="">All Skill Domains</option>
