@@ -1,6 +1,9 @@
+from datetime import timedelta
 import os
-from flask import Flask, render_template
+import secrets
+from flask import Flask, jsonify, render_template, request
 from sqlalchemy import text
+from werkzeug.middleware.proxy_fix import ProxyFix
 from app.models import db
 from app.routes.auth import auth_bp, bcrypt
 from app.routes.calls import calls_bp
@@ -15,6 +18,15 @@ from app.routes.tasks import tasks_bp
 from app.seed import seed_database
 
 
+def _resolve_database_uri(default_sqlite_path: str) -> str:
+    uri = (os.environ.get("DATABASE_URL") or "").strip()
+    if uri:
+        if uri.startswith("postgres://"):
+            uri = "postgresql://" + uri[len("postgres://") :]
+        return uri
+    return f"sqlite:///{default_sqlite_path}"
+
+
 def create_app(test_config=None):
     app = Flask(
         __name__,
@@ -22,19 +34,54 @@ def create_app(test_config=None):
         static_folder="static",
     )
 
-    instance_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "instance")
+    is_prod = bool(
+        os.environ.get("RENDER")
+        or os.environ.get("SKILLSPHERE_ENV", "").lower() == "production"
+    )
+    is_testing = bool(test_config and test_config.get("TESTING"))
+
+    data_dir = (os.environ.get("SKILLSPHERE_DATA_DIR") or "").strip()
+    if data_dir:
+        instance_dir = data_dir
+    else:
+        instance_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "instance")
     os.makedirs(instance_dir, exist_ok=True)
     default_db_path = os.path.join(instance_dir, "skillsphere.db")
 
+    db_uri = _resolve_database_uri(default_db_path)
+    if test_config and test_config.get("SQLALCHEMY_DATABASE_URI"):
+        db_uri = test_config["SQLALCHEMY_DATABASE_URI"]
+
+    env_secret = os.environ.get("SKILLSPHERE_SECRET") or os.environ.get("SECRET_KEY")
+    if is_prod and not is_testing:
+        secret_key = env_secret if env_secret and len(env_secret) >= 16 else secrets.token_hex(32)
+    else:
+        secret_key = env_secret or "skillsphere-dev-secret-key"
+
+    engine_options = {}
+    if db_uri.startswith("sqlite"):
+        engine_options = {"connect_args": {"timeout": 15}}
+    else:
+        engine_options = {"pool_pre_ping": True}
+
     app.config.from_mapping(
-        SECRET_KEY=os.environ.get("SKILLSPHERE_SECRET", "skillsphere-dev-secret-key"),
-        SQLALCHEMY_DATABASE_URI=f"sqlite:///{default_db_path}",
+        SECRET_KEY=secret_key,
+        SQLALCHEMY_DATABASE_URI=db_uri,
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
-        SQLALCHEMY_ENGINE_OPTIONS={"connect_args": {"timeout": 15}},
+        SQLALCHEMY_ENGINE_OPTIONS=engine_options,
+        MAX_CONTENT_LENGTH=16 * 1024 * 1024,
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=(is_prod and not is_testing),
+        PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+        DEMO_LOGIN_DISABLED=os.environ.get("DISABLE_DEMO_LOGIN", "").lower() in ("1", "true", "yes"),
     )
 
     if test_config:
         app.config.update(test_config)
+
+    if is_prod and not app.config.get("TESTING"):
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
     db.init_app(app)
     bcrypt.init_app(app)
@@ -50,6 +97,50 @@ def create_app(test_config=None):
     app.register_blueprint(notifications_bp)
     app.register_blueprint(calls_bp)
 
+    @app.after_request
+    def apply_security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault(
+            "Permissions-Policy",
+            "camera=(self), microphone=(self), geolocation=()",
+        )
+        if request.path.startswith("/static/uploads/"):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'none'; script-src 'none';"
+            )
+        else:
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                "font-src 'self' https://fonts.gstatic.com; "
+                "img-src 'self' data: blob:; "
+                "media-src 'self' blob:; "
+                "connect-src 'self'; "
+                "frame-ancestors 'self'; "
+                "base-uri 'self'; "
+                "form-action 'self';",
+            )
+        if request.is_secure or (is_prod and not app.config.get("TESTING")):
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        if request.path.startswith("/api/") and request.path != "/api/chat/stream":
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    @app.errorhandler(413)
+    def handle_payload_too_large(_err):
+        return jsonify({"error": "Uploaded file exceeds the 16 MB request limit"}), 413
+
+    @app.errorhandler(500)
+    def handle_internal_error(_err):
+        db.session.rollback()
+        return jsonify({"error": "Internal server error"}), 500
+
     @app.get("/")
     @app.get("/my-projects")
     @app.get("/profile")
@@ -58,12 +149,14 @@ def create_app(test_config=None):
 
     @app.get("/api/health")
     def health():
+        db.session.execute(text("SELECT 1"))
         return {"status": "ok", "app": "SkillSphere"}, 200
 
     with app.app_context():
         db.create_all()
-        _ensure_user_contact_columns()
-        _ensure_message_attachment_columns()
+        if db.engine.dialect.name == "sqlite":
+            _ensure_user_contact_columns()
+            _ensure_message_attachment_columns()
         if not app.config.get("SKIP_SEED"):
             seed_database(bcrypt)
 

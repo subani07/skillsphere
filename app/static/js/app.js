@@ -3366,12 +3366,12 @@ const App = {
               </div>
               <div class="grid-2" style="gap:0.7rem">
                 <div class="form-group">
-                  <label class="form-label">New Password</label>
-                  <input class="input w-full" type="password" name="new_password" minlength="4" required />
+                  <label class="form-label">New Password (8+ chars)</label>
+                  <input class="input w-full" type="password" name="new_password" minlength="8" required />
                 </div>
                 <div class="form-group">
                   <label class="form-label">Confirm New Password</label>
-                  <input class="input w-full" type="password" name="confirm_password" minlength="4" required />
+                  <input class="input w-full" type="password" name="confirm_password" minlength="8" required />
                 </div>
               </div>
               <button class="btn btn-primary btn-sm" type="submit">Update Password</button>
@@ -4103,7 +4103,7 @@ const App = {
             <div class="form-group"><label class="form-label">University Email</label><input class="input w-full" type="email" name="email" required /></div>
           </div>
           <div class="grid-2" style="gap:0.7rem">
-            <div class="form-group"><label class="form-label">Password</label><input class="input w-full" type="password" name="password" minlength="4" required /></div>
+            <div class="form-group"><label class="form-label">Password (8+ chars)</label><input class="input w-full" type="password" name="password" minlength="8" required /></div>
             <div class="form-group"><label class="form-label">Major</label><input class="input w-full" name="major" value="Computer Science" /></div>
           </div>
           <div class="grid-2" style="gap:0.7rem">

@@ -809,6 +809,73 @@ class SkillSphereTestCase(unittest.TestCase):
         ).get_json()["calls"]
         self.assertEqual(len(hist), 2)
 
+    def test_production_security_headers_and_auth_hardening(self):
+        from app import _resolve_database_uri
+
+        # Security headers on HTML and API responses
+        html_res = self.client.get("/")
+        self.assertEqual(html_res.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(html_res.headers.get("X-Frame-Options"), "SAMEORIGIN")
+        self.assertIn("camera=(self)", html_res.headers.get("Permissions-Policy", ""))
+        self.assertIn("default-src 'self'", html_res.headers.get("Content-Security-Policy", ""))
+
+        api_res = self.client.get("/api/health")
+        self.assertEqual(api_res.status_code, 200)
+        self.assertEqual(api_res.headers.get("Cache-Control"), "no-store")
+
+        # Short password (< 8 chars) rejected on registration
+        short_reg = self.client.post(
+            "/api/auth/register",
+            json={"name": "Short Pw", "email": "short@example.com", "password": "12345"},
+        )
+        self.assertEqual(short_reg.status_code, 400)
+
+        # postgres:// URI normalized to postgresql:// for SQLAlchemy 2
+        old_db_env = os.environ.get("DATABASE_URL")
+        os.environ["DATABASE_URL"] = "postgres://user:pass@host:5432/skillsphere"
+        try:
+            self.assertEqual(
+                _resolve_database_uri("/tmp/fallback.db"),
+                "postgresql://user:pass@host:5432/skillsphere",
+            )
+        finally:
+            if old_db_env is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = old_db_env
+
+        # Production env never falls back to hardcoded dev secret key
+        old_env = os.environ.get("SKILLSPHERE_ENV")
+        old_sec = os.environ.get("SKILLSPHERE_SECRET")
+        os.environ["SKILLSPHERE_ENV"] = "production"
+        os.environ.pop("SKILLSPHERE_SECRET", None)
+        prod_app = None
+        try:
+            prod_app = create_app(
+                {"SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:", "SKIP_SEED": True}
+            )
+            self.assertNotEqual(prod_app.config["SECRET_KEY"], "skillsphere-dev-secret-key")
+            self.assertTrue(len(prod_app.config["SECRET_KEY"]) >= 32)
+            self.assertTrue(prod_app.config["SESSION_COOKIE_SECURE"])
+            self.assertTrue(prod_app.config["SESSION_COOKIE_HTTPONLY"])
+            self.assertEqual(prod_app.config["SESSION_COOKIE_SAMESITE"], "Lax")
+        finally:
+            if prod_app is not None:
+                with prod_app.app_context():
+                    db.session.remove()
+                    db.engine.dispose()
+            if old_env is None:
+                os.environ.pop("SKILLSPHERE_ENV", None)
+            else:
+                os.environ["SKILLSPHERE_ENV"] = old_env
+            if old_sec is not None:
+                os.environ["SKILLSPHERE_SECRET"] = old_sec
+
+        # Optional DEMO_LOGIN_DISABLED flag blocks demo-login
+        self.app.config["DEMO_LOGIN_DISABLED"] = True
+        blocked = self.client.post("/api/auth/demo-login", json={"email": "maya@skillsphere.edu"})
+        self.assertEqual(blocked.status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

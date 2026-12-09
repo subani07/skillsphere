@@ -1,10 +1,34 @@
-from flask import Blueprint, jsonify, request, session
+from collections import defaultdict, deque
+import threading
+import time
+from flask import Blueprint, current_app, jsonify, request, session
 from flask_bcrypt import Bcrypt
 from app.models import User, UserSkill, db
 from app.routes import current_user, generate_session_token, get_or_create_skill, login_required, verify_session_token
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 bcrypt = Bcrypt()
+
+_rate_lock = threading.Lock()
+_rate_buckets = defaultdict(deque)
+
+
+def _check_rate_limit(bucket_name: str, limit: int = 20, window_seconds: int = 60):
+    """Simple sliding-window IP rate limiter for auth endpoints."""
+    if current_app.config.get("TESTING") and not current_app.config.get("ENABLE_RATE_LIMIT_IN_TESTS"):
+        return None
+    ip = request.remote_addr or "unknown"
+    key = f"{bucket_name}:{ip}"
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _rate_lock:
+        q = _rate_buckets[key]
+        while q and q[0] < cutoff:
+            q.popleft()
+        if len(q) >= limit:
+            return jsonify({"error": "Too many attempts. Please wait a minute and try again."}), 429
+        q.append(now)
+    return None
 
 
 @auth_bp.get("/me")
@@ -22,13 +46,16 @@ def get_me():
 
 @auth_bp.post("/register")
 def register():
+    limited = _check_rate_limit("register", limit=15, window_seconds=60)
+    if limited:
+        return limited
     data = request.get_json(silent=True) or {}
     name = (data.get("name") or "").strip()
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
-    if not name or not email or len(password) < 4:
+    if not name or not email or "@" not in email or len(password) < 8:
         return (
-            jsonify({"error": "Name, valid email, and password (4+ chars) are required"}),
+            jsonify({"error": "Name, valid email, and password (8+ chars) are required"}),
             400,
         )
 
@@ -77,6 +104,7 @@ def register():
             )
 
     db.session.commit()
+    session.permanent = True
     session["user_id"] = user.id
     return jsonify(
         {
@@ -88,12 +116,16 @@ def register():
 
 @auth_bp.post("/login")
 def login():
+    limited = _check_rate_limit("login", limit=20, window_seconds=60)
+    if limited:
+        return limited
     data = request.get_json(silent=True) or {}
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
     user = User.query.filter_by(email=email).first()
     if not user or not bcrypt.check_password_hash(user.password_hash, password):
         return jsonify({"error": "Invalid email or password"}), 401
+    session.permanent = True
     session["user_id"] = user.id
     return jsonify(
         {
@@ -105,6 +137,11 @@ def login():
 
 @auth_bp.post("/demo-login")
 def demo_login():
+    if current_app.config.get("DEMO_LOGIN_DISABLED"):
+        return jsonify({"error": "Demo login is disabled in this environment"}), 403
+    limited = _check_rate_limit("demo_login", limit=30, window_seconds=60)
+    if limited:
+        return limited
     data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
     email = (data.get("email") or "").strip().lower()
@@ -120,6 +157,7 @@ def demo_login():
         return jsonify({"error": "Demo student account not found"}), 404
     if not user.is_demo:
         return jsonify({"error": "Password authentication is required for this account"}), 403
+    session.permanent = True
     session["user_id"] = user.id
     return jsonify(
         {
@@ -144,13 +182,16 @@ def logout():
 @auth_bp.post("/change-password")
 @login_required
 def change_password(user):
+    limited = _check_rate_limit("change_password", limit=10, window_seconds=60)
+    if limited:
+        return limited
     data = request.get_json(silent=True) or {}
     current_pw = data.get("current_password") or ""
     new_pw = data.get("new_password") or ""
     if not current_pw or not bcrypt.check_password_hash(user.password_hash, current_pw):
         return jsonify({"error": "Current password is incorrect"}), 401
-    if len(new_pw) < 4:
-        return jsonify({"error": "New password must be at least 4 characters"}), 400
+    if len(new_pw) < 8:
+        return jsonify({"error": "New password must be at least 8 characters"}), 400
     user.password_hash = bcrypt.generate_password_hash(new_pw).decode("utf-8")
     db.session.commit()
     return jsonify({"ok": True, "message": "Password updated successfully"}), 200

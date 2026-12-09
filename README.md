@@ -26,3 +26,12 @@ Open `http://127.0.0.1:5050` in your browser. Seeded demo accounts (password `de
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+## Deploying to Render
+This repository includes a production-hardened [render.yaml](render.yaml) Blueprint and [Procfile](Procfile):
+1. Sign in to [Render](https://dashboard.render.com) and click **New → Blueprint** (or **New → Web Service**).
+2. Connect your GitHub repository (`subani07/skillsphere`) and select branch `main`.
+3. Render automatically provisions the `skillsphere` web service (`gunicorn` with `gthread` for real-time SSE & WebRTC signaling), a managed PostgreSQL database (`skillsphere-db`), and an auto-generated `SKILLSPHERE_SECRET`.
+4. Optional environment variables:
+   - `DISABLE_DEMO_LOGIN=1` to disable 1-click demo persona switching in production.
+   - `SKILLSPHERE_DATA_DIR=/var/data` if attaching a Render Persistent Disk for uploaded avatars/chat media.
