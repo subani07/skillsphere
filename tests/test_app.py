@@ -1,3 +1,4 @@
+import io
 import os
 import sys
 import tempfile
@@ -539,6 +540,274 @@ class SkillSphereTestCase(unittest.TestCase):
         )
         self.assertEqual(good_pw.status_code, 200)
         self.assertEqual(good_pw.get_json()["user"]["id"], real_user["id"])
+
+    def test_skill_swap_scheduler_and_notifications(self):
+        maya = self.login_demo("maya@skillsphere.edu")
+        liam = self.login_demo("liam@skillsphere.edu")
+
+        # Maya proposes a Skill Swap with Liam
+        self.login_demo("maya@skillsphere.edu")
+        create_res = self.client.post(
+            "/api/swaps",
+            json={
+                "recipient_id": liam["id"],
+                "teach_skill": "React",
+                "learn_skill": "PyTorch",
+                "scheduled_at": "2026-12-12 15:00",
+                "duration_minutes": 45,
+                "meeting_link": "https://meet.google.com/abc-defg-hij",
+                "notes": "Focus on hooks and tensor basics",
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        swap = create_res.get_json()["swap"]
+        self.assertEqual(swap["status"], "proposed")
+
+        # Liam sees incoming swap & unified notification
+        self.login_demo("liam@skillsphere.edu")
+        swaps_res = self.client.get("/api/swaps").get_json()
+        self.assertEqual(swaps_res["counts"]["pending_incoming"], 1)
+
+        notifs = self.client.get("/api/notifications").get_json()
+        self.assertGreaterEqual(notifs["unread_count"], 1)
+        self.assertTrue(any(n["kind"] == "swap" for n in notifs["notifications"]))
+
+        # Liam accepts, then completes the swap
+        acc = self.client.post(f"/api/swaps/{swap['id']}/respond", json={"decision": "accept"})
+        self.assertEqual(acc.status_code, 200)
+        self.assertEqual(acc.get_json()["swap"]["status"], "accepted")
+
+        comp = self.client.post(f"/api/swaps/{swap['id']}/respond", json={"decision": "complete"})
+        self.assertEqual(comp.status_code, 200)
+        self.assertEqual(comp.get_json()["swap"]["status"], "completed")
+
+        # Completed swap counter updated on both Maya and Liam profiles
+        liam_profile = self.client.get(f"/api/students/{liam['id']}").get_json()["student"]
+        maya_profile = self.client.get(f"/api/students/{maya['id']}").get_json()["student"]
+        self.assertEqual(liam_profile["completed_swaps"], 1)
+        self.assertEqual(maya_profile["completed_swaps"], 1)
+
+        # Mark all notifications read
+        read_all = self.client.post("/api/notifications/read", json={"all": True})
+        self.assertEqual(read_all.status_code, 200)
+        self.assertEqual(read_all.get_json()["unread_count"], 0)
+
+    def test_password_change_avatar_upload_and_typing(self):
+        reg = self.client.post(
+            "/api/auth/register",
+            json={
+                "name": "Samir Patel",
+                "email": "samir@example.com",
+                "password": "oldpass123",
+            },
+        )
+        self.assertEqual(reg.status_code, 201)
+        samir_token = reg.get_json()["token"]
+        headers = {"X-Session-Token": samir_token}
+
+        # Wrong current password rejected
+        bad_cp = self.client.post(
+            "/api/auth/change-password",
+            json={"current_password": "wrong", "new_password": "newpass123"},
+            headers=headers,
+        )
+        self.assertEqual(bad_cp.status_code, 401)
+
+        # Valid password change succeeds and works for login
+        ok_cp = self.client.post(
+            "/api/auth/change-password",
+            json={"current_password": "oldpass123", "new_password": "newpass123"},
+            headers=headers,
+        )
+        self.assertEqual(ok_cp.status_code, 200)
+
+        relogin = self.client.post(
+            "/api/auth/login",
+            json={"email": "samir@example.com", "password": "newpass123"},
+        )
+        self.assertEqual(relogin.status_code, 200)
+
+        # Invalid image bytes rejected
+        bad_avatar = self.client.post(
+            "/api/profile/avatar",
+            data={"file": (io.BytesIO(b"not-a-png"), "fake.png")},
+            content_type="multipart/form-data",
+            headers=headers,
+        )
+        self.assertEqual(bad_avatar.status_code, 400)
+
+        # Valid PNG header accepted, then deleted cleanly
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        ok_avatar = self.client.post(
+            "/api/profile/avatar",
+            data={"file": (io.BytesIO(png_bytes), "avatar.png")},
+            content_type="multipart/form-data",
+            headers=headers,
+        )
+        self.assertEqual(ok_avatar.status_code, 200)
+        avatar_url = ok_avatar.get_json()["user"]["avatar_url"]
+        self.assertTrue(avatar_url.startswith("/static/uploads/avatars/"))
+
+        del_avatar = self.client.delete("/api/profile/avatar", headers=headers)
+        self.assertEqual(del_avatar.status_code, 200)
+        self.assertEqual(del_avatar.get_json()["user"]["avatar_url"], "")
+
+        # Typing indicator works for DM peer
+        maya = self.client.get("/api/students").get_json()["students"][0]
+        typ_res = self.client.post(
+            "/api/chat/typing",
+            json={"type": "dm", "id": maya["id"], "is_typing": True},
+            headers=headers,
+        )
+        self.assertEqual(typ_res.status_code, 200)
+
+    def test_chat_media_documents_and_audio_attachments(self):
+        maya = self.login_demo("maya@skillsphere.edu")
+        liam = self.login_demo("liam@skillsphere.edu")
+        created_urls = []
+
+        try:
+            # 1) Image DM without text caption
+            img_res = self.client.post(
+                f"/api/chat/dm/{maya['id']}",
+                data={"content": "", "file": (io.BytesIO(b"\x89PNG\r\n\x1a\nIHDR"), "diagram.png")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(img_res.status_code, 201)
+            img_msg = img_res.get_json()["message"]
+            self.assertEqual(img_msg["attachment_type"], "image")
+            self.assertEqual(img_msg["attachment_name"], "diagram.png")
+            created_urls.append(img_msg["attachment_url"])
+
+            # 2) PDF document in project 1 channel (Liam & Maya are members)
+            doc_res = self.client.post(
+                "/api/chat/project/1",
+                data={"content": "Architecture notes", "file": (io.BytesIO(b"%PDF-1.4 test"), "spec.pdf")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(doc_res.status_code, 201)
+            doc_msg = doc_res.get_json()["message"]
+            self.assertEqual(doc_msg["attachment_type"], "document")
+            self.assertEqual(doc_msg["content"], "Architecture notes")
+            created_urls.append(doc_msg["attachment_url"])
+
+            # 3) Audio voice note (.webm with audio/webm mime) in DM
+            aud_res = self.client.post(
+                f"/api/chat/dm/{maya['id']}",
+                data={
+                    "content": "",
+                    "file": (io.BytesIO(b"\x1a\x45\xdf\xa3audio"), "voice-note.webm", "audio/webm"),
+                },
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(aud_res.status_code, 201)
+            aud_msg = aud_res.get_json()["message"]
+            self.assertEqual(aud_msg["attachment_type"], "audio")
+            created_urls.append(aud_msg["attachment_url"])
+
+            # 4) Disallowed executable extension rejected
+            bad_res = self.client.post(
+                f"/api/chat/dm/{maya['id']}",
+                data={"content": "", "file": (io.BytesIO(b"MZ"), "payload.exe")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(bad_res.status_code, 400)
+
+            # 5) Maya receives both image & audio DMs
+            self.login_demo("maya@skillsphere.edu")
+            dm_msgs = self.client.get(f"/api/chat/dm/{liam['id']}").get_json()["messages"]
+            types = [m["attachment_type"] for m in dm_msgs if m["attachment_url"]]
+            self.assertIn("image", types)
+            self.assertIn("audio", types)
+        finally:
+            static_root = os.path.join(os.path.dirname(os.path.dirname(__file__)), "app", "static")
+            for url in created_urls:
+                if url.startswith("/static/"):
+                    rel = url[len("/static/"):].replace("/", os.sep)
+                    path = os.path.join(static_root, rel)
+                    if os.path.isfile(path):
+                        os.remove(path)
+
+    def test_audio_and_video_call_signaling(self):
+        maya_login = self.client.post(
+            "/api/auth/demo-login", json={"email": "maya@skillsphere.edu"}
+        ).get_json()
+        maya = maya_login["user"]
+        maya_tok = maya_login["token"]
+
+        liam_login = self.client.post(
+            "/api/auth/demo-login", json={"email": "liam@skillsphere.edu"}
+        ).get_json()
+        liam = liam_login["user"]
+        liam_tok = liam_login["token"]
+
+        # Maya starts a video call to Liam
+        start_res = self.client.post(
+            "/api/calls/start",
+            json={
+                "callee_id": liam["id"],
+                "call_type": "video",
+                "offer": {"type": "offer", "sdp": "fake-sdp-offer"},
+            },
+            headers={"X-Session-Token": maya_tok},
+        )
+        self.assertEqual(start_res.status_code, 201)
+        call = start_res.get_json()["call"]
+        self.assertEqual(call["status"], "ringing")
+        self.assertEqual(call["call_type"], "video")
+
+        # Liam answers
+        ans_res = self.client.post(
+            f"/api/calls/{call['id']}/answer",
+            json={"answer": {"type": "answer", "sdp": "fake-sdp-answer"}},
+            headers={"X-Session-Token": liam_tok},
+        )
+        self.assertEqual(ans_res.status_code, 200)
+        self.assertEqual(ans_res.get_json()["call"]["status"], "active")
+
+        # ICE candidate relay works
+        ice_res = self.client.post(
+            f"/api/calls/{call['id']}/candidate",
+            json={"candidate": {"candidate": "candidate:1", "sdpMid": "0"}},
+            headers={"X-Session-Token": maya_tok},
+        )
+        self.assertEqual(ice_res.status_code, 200)
+
+        # Maya hangs up -> ended
+        end_res = self.client.post(
+            f"/api/calls/{call['id']}/end",
+            json={"reason": "hangup"},
+            headers={"X-Session-Token": maya_tok},
+        )
+        self.assertEqual(end_res.status_code, 200)
+        self.assertEqual(end_res.get_json()["call"]["status"], "ended")
+
+        # Missed call creates a notification for callee
+        missed_start = self.client.post(
+            "/api/calls/start",
+            json={
+                "callee_id": liam["id"],
+                "call_type": "audio",
+                "offer": {"type": "offer", "sdp": "fake-sdp-offer-2"},
+            },
+            headers={"X-Session-Token": maya_tok},
+        ).get_json()["call"]
+        miss_end = self.client.post(
+            f"/api/calls/{missed_start['id']}/end",
+            json={"reason": "hangup"},
+            headers={"X-Session-Token": maya_tok},
+        )
+        self.assertEqual(miss_end.get_json()["call"]["status"], "missed")
+
+        notifs = self.client.get(
+            "/api/notifications", headers={"X-Session-Token": liam_tok}
+        ).get_json()["notifications"]
+        self.assertTrue(any(n["kind"] == "call" for n in notifs))
+
+        hist = self.client.get(
+            "/api/calls/history", headers={"X-Session-Token": liam_tok}
+        ).get_json()["calls"]
+        self.assertEqual(len(hist), 2)
 
 
 if __name__ == "__main__":

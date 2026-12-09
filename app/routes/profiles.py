@@ -1,8 +1,36 @@
-from flask import Blueprint, jsonify, request
+import os
+import uuid
+from flask import Blueprint, current_app, jsonify, request
 from app.models import Project, Skill, TeamMember, User, UserSkill, db
 from app.routes import get_or_create_skill, login_required
 
 profiles_bp = Blueprint("profiles", __name__, url_prefix="/api")
+
+MAX_AVATAR_BYTES = 2 * 1024 * 1024
+ALLOWED_AVATAR_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+
+def _is_valid_image_bytes(header: bytes) -> bool:
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if header.startswith(b"\xff\xd8\xff"):
+        return True
+    if header.startswith(b"GIF87a") or header.startswith(b"GIF89a"):
+        return True
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return True
+    return False
+
+
+def _remove_local_avatar_file(avatar_url: str):
+    if avatar_url and avatar_url.startswith("/static/uploads/avatars/"):
+        fname = os.path.basename(avatar_url)
+        fpath = os.path.join(current_app.static_folder, "uploads", "avatars", fname)
+        if os.path.isfile(fpath):
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
 
 
 @profiles_bp.get("/skills")
@@ -119,5 +147,44 @@ def update_profile(user):
                         )
                     )
 
+    db.session.commit()
+    return jsonify({"user": user.to_dict(include_details=True)}), 200
+
+
+@profiles_bp.post("/profile/avatar")
+@login_required
+def upload_avatar(user):
+    file = request.files.get("file")
+    if not file or not file.filename:
+        return jsonify({"error": "Please select an image file"}), 400
+
+    _, ext = os.path.splitext(file.filename.lower())
+    if ext not in ALLOWED_AVATAR_EXTS:
+        return jsonify({"error": "Unsupported format. Use PNG, JPG, GIF, or WEBP"}), 400
+
+    raw = file.read(MAX_AVATAR_BYTES + 1)
+    if len(raw) > MAX_AVATAR_BYTES:
+        return jsonify({"error": "Image must be 2 MB or smaller"}), 400
+    if not _is_valid_image_bytes(raw[:16]):
+        return jsonify({"error": "File is not a valid image"}), 400
+
+    avatars_dir = os.path.join(current_app.static_folder, "uploads", "avatars")
+    os.makedirs(avatars_dir, exist_ok=True)
+
+    _remove_local_avatar_file(user.avatar_url)
+    filename = f"user_{user.id}_{uuid.uuid4().hex[:10]}{ext}"
+    with open(os.path.join(avatars_dir, filename), "wb") as out:
+        out.write(raw)
+
+    user.avatar_url = f"/static/uploads/avatars/{filename}"
+    db.session.commit()
+    return jsonify({"user": user.to_dict(include_details=True)}), 200
+
+
+@profiles_bp.delete("/profile/avatar")
+@login_required
+def delete_avatar(user):
+    _remove_local_avatar_file(user.avatar_url)
+    user.avatar_url = ""
     db.session.commit()
     return jsonify({"user": user.to_dict(include_details=True)}), 200

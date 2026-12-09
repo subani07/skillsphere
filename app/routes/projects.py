@@ -11,6 +11,7 @@ from app.models import (
 )
 from app.routes import current_user, get_or_create_skill, login_required
 from app.routes.chat import _publish_chat_event
+from app.routes.notifications import push_notification
 
 projects_bp = Blueprint("projects", __name__, url_prefix="/api")
 
@@ -235,8 +236,28 @@ def create_join_request(user, project_id):
     db.session.add(jr)
     if kind == "invite":
         _log(project.id, user.id, f"Invited {target.name} to join as {jr.proposed_role}")
+        push_notification(
+            target.id,
+            "invite",
+            f"{user.name} invited you to {project.title}",
+            f"Proposed role: {jr.proposed_role}",
+            link_view="profile",
+            link_data={"project_id": project.id},
+            actor_id=user.id,
+        )
     else:
         _log(project.id, user.id, f"{user.name} requested to join as {jr.proposed_role}")
+        for m in project.members:
+            if m.is_lead and m.user_id != user.id:
+                push_notification(
+                    m.user_id,
+                    "join_request",
+                    f"{user.name} requested to join {project.title}",
+                    f"Proposed role: {jr.proposed_role}",
+                    link_view="profile",
+                    link_data={"project_id": project.id, "requester_id": user.id},
+                    actor_id=user.id,
+                )
     db.session.commit()
     jr_dict = jr.to_dict()
     if kind == "invite":
@@ -334,6 +355,27 @@ def respond_join_request(user, req_id):
     else:
         jr.status = "declined"
         _log(project.id, user.id, f"Declined {jr.kind} for {jr.user.name}")
+
+    if jr.kind == "request" and jr.user_id != user.id:
+        push_notification(
+            jr.user_id,
+            "join_request",
+            f"{user.name} {jr.status} your request for {project.title}",
+            f"Role: {jr.proposed_role}",
+            link_view="workspace" if jr.status == "accepted" else "profile",
+            link_data={"projectId": project.id},
+            actor_id=user.id,
+        )
+    elif jr.kind == "invite" and project.owner_id != user.id:
+        push_notification(
+            project.owner_id,
+            "invite",
+            f"{user.name} {jr.status} your invite to {project.title}",
+            f"Role: {jr.proposed_role}",
+            link_view="workspace",
+            link_data={"projectId": project.id},
+            actor_id=user.id,
+        )
 
     db.session.commit()
     return jsonify(

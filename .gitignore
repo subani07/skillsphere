@@ -8,3 +8,4 @@ instance/
 .env
 .DS_Store
 Thumbs.db
+app/static/uploads/

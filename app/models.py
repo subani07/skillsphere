@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 from flask_sqlalchemy import SQLAlchemy
 
 db = SQLAlchemy()
@@ -26,6 +27,7 @@ class User(db.Model):
     linkedin_url = db.Column(db.String(255), default="")
     portfolio_url = db.Column(db.String(255), default="")
     avatar_color = db.Column(db.String(20), default="#4f46e5")
+    avatar_url = db.Column(db.String(255), default="")
     is_demo = db.Column(db.Boolean, default=False, nullable=False)
     created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
 
@@ -73,6 +75,16 @@ class User(db.Model):
                     counts[s] = counts.get(s, 0) + 1
         return counts
 
+    @property
+    def completed_swaps_count(self):
+        return SkillSwapSession.query.filter(
+            SkillSwapSession.status == "completed",
+            db.or_(
+                SkillSwapSession.proposer_id == self.id,
+                SkillSwapSession.recipient_id == self.id,
+            ),
+        ).count()
+
     def to_dict(self, include_details=True):
         data = {
             "id": self.id,
@@ -89,11 +101,13 @@ class User(db.Model):
             "linkedin_url": self.linkedin_url or "",
             "portfolio_url": self.portfolio_url or "",
             "avatar_color": self.avatar_color,
+            "avatar_url": self.avatar_url or "",
             "is_demo": bool(self.is_demo),
             "initials": "".join(p[0].upper() for p in self.name.split()[:2]) or "SS",
             "average_rating": self.average_rating,
             "review_count": len(self.reviews_received),
             "project_count": len(self.memberships),
+            "completed_swaps": self.completed_swaps_count,
             "offered_skills": [us.to_dict() for us in self.offered_skills],
             "wanted_skills": [us.to_dict() for us in self.wanted_skills],
             "endorsements": self.endorsement_counts,
@@ -331,6 +345,7 @@ class TeamMember(db.Model):
             "major": self.user.major,
             "year": self.user.year,
             "avatar_color": self.user.avatar_color,
+            "avatar_url": self.user.avatar_url or "",
             "initials": "".join(p[0].upper() for p in self.user.name.split()[:2]) or "SS",
             "role": self.role,
             "is_lead": self.is_lead,
@@ -369,6 +384,7 @@ class JoinRequest(db.Model):
             "project_lead_name": lead_user.name if lead_user else "",
             "project_lead_major": lead_user.major if lead_user else "",
             "project_lead_avatar_color": lead_user.avatar_color if lead_user else "#4f46e5",
+            "project_lead_avatar_url": lead_user.avatar_url if lead_user else "",
             "project_lead_initials": (
                 "".join(p[0].upper() for p in lead_user.name.split()[:2])
                 if lead_user
@@ -380,6 +396,7 @@ class JoinRequest(db.Model):
             "user_university": self.user.university if self.user else "",
             "user_major": self.user.major if self.user else "",
             "user_avatar_color": self.user.avatar_color if self.user else "#4f46e5",
+            "user_avatar_url": self.user.avatar_url if self.user else "",
             "user_initials": (
                 "".join(p[0].upper() for p in self.user.name.split()[:2])
                 if self.user
@@ -466,7 +483,12 @@ class Message(db.Model):
     sender_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
     project_id = db.Column(db.Integer, db.ForeignKey("projects.id"), nullable=True)
     recipient_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
-    content = db.Column(db.Text, nullable=False)
+    content = db.Column(db.Text, nullable=False, default="")
+    attachment_url = db.Column(db.String(255), default="")
+    attachment_name = db.Column(db.String(255), default="")
+    attachment_type = db.Column(db.String(30), default="")
+    attachment_mime = db.Column(db.String(100), default="")
+    attachment_size = db.Column(db.Integer, default=0)
     created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
 
     sender = db.relationship("User", foreign_keys=[sender_id])
@@ -479,6 +501,7 @@ class Message(db.Model):
             "sender_id": self.sender_id,
             "sender_name": self.sender.name if self.sender else "Unknown",
             "sender_color": self.sender.avatar_color if self.sender else "#4f46e5",
+            "sender_avatar_url": self.sender.avatar_url if self.sender else "",
             "sender_initials": (
                 "".join(p[0].upper() for p in self.sender.name.split()[:2])
                 if self.sender
@@ -487,7 +510,12 @@ class Message(db.Model):
             "project_id": self.project_id,
             "recipient_id": self.recipient_id,
             "recipient_name": self.recipient.name if self.recipient else None,
-            "content": self.content,
+            "content": self.content or "",
+            "attachment_url": self.attachment_url or "",
+            "attachment_name": self.attachment_name or "",
+            "attachment_type": self.attachment_type or "",
+            "attachment_mime": self.attachment_mime or "",
+            "attachment_size": self.attachment_size or 0,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
@@ -580,3 +608,139 @@ class ChatReadState(db.Model):
     __table_args__ = (
         db.UniqueConstraint("user_id", "thread_type", "thread_id", name="uq_chat_read_state"),
     )
+
+
+class SkillSwapSession(db.Model):
+    __tablename__ = "skill_swap_sessions"
+
+    id = db.Column(db.Integer, primary_key=True)
+    proposer_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    recipient_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    teach_skill = db.Column(db.String(100), nullable=False)
+    learn_skill = db.Column(db.String(100), nullable=False)
+    scheduled_at = db.Column(db.String(60), nullable=False)
+    duration_minutes = db.Column(db.Integer, default=45, nullable=False)
+    meeting_link = db.Column(db.String(255), default="")
+    notes = db.Column(db.Text, default="")
+    status = db.Column(db.String(20), default="proposed", nullable=False)
+    # proposed | accepted | declined | completed | cancelled
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+
+    proposer = db.relationship("User", foreign_keys=[proposer_id])
+    recipient = db.relationship("User", foreign_keys=[recipient_id])
+
+    def _user_summary(self, u):
+        if not u:
+            return {"id": None, "name": "Student", "initials": "SS", "avatar_color": "#4f46e5", "avatar_url": "", "major": ""}
+        return {
+            "id": u.id,
+            "name": u.name,
+            "initials": "".join(p[0].upper() for p in u.name.split()[:2]) or "SS",
+            "avatar_color": u.avatar_color,
+            "avatar_url": u.avatar_url or "",
+            "major": u.major,
+        }
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "proposer_id": self.proposer_id,
+            "recipient_id": self.recipient_id,
+            "proposer": self._user_summary(self.proposer),
+            "recipient": self._user_summary(self.recipient),
+            "teach_skill": self.teach_skill,
+            "learn_skill": self.learn_skill,
+            "scheduled_at": self.scheduled_at,
+            "duration_minutes": self.duration_minutes,
+            "meeting_link": self.meeting_link or "",
+            "notes": self.notes or "",
+            "status": self.status,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class Notification(db.Model):
+    __tablename__ = "notifications"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    kind = db.Column(db.String(40), nullable=False)
+    title = db.Column(db.String(180), nullable=False)
+    body = db.Column(db.String(300), default="")
+    link_view = db.Column(db.String(40), default="matchmaker")
+    link_data = db.Column(db.Text, default="{}")
+    actor_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    is_read = db.Column(db.Boolean, default=False, nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+
+    actor = db.relationship("User", foreign_keys=[actor_id])
+
+    def to_dict(self):
+        try:
+            parsed_data = json.loads(self.link_data or "{}")
+        except (TypeError, ValueError):
+            parsed_data = {}
+        return {
+            "id": self.id,
+            "user_id": self.user_id,
+            "kind": self.kind,
+            "title": self.title,
+            "body": self.body or "",
+            "link_view": self.link_view,
+            "link_data": parsed_data,
+            "actor_id": self.actor_id,
+            "actor_name": self.actor.name if self.actor else "",
+            "actor_avatar_color": self.actor.avatar_color if self.actor else "#4f46e5",
+            "actor_avatar_url": self.actor.avatar_url if self.actor else "",
+            "actor_initials": (
+                "".join(p[0].upper() for p in self.actor.name.split()[:2])
+                if self.actor
+                else "SS"
+            ),
+            "is_read": bool(self.is_read),
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class CallSession(db.Model):
+    __tablename__ = "call_sessions"
+
+    id = db.Column(db.Integer, primary_key=True)
+    caller_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    callee_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    call_type = db.Column(db.String(20), default="audio", nullable=False)  # audio | video
+    status = db.Column(db.String(20), default="ringing", nullable=False)
+    # ringing | active | ended | declined | missed
+    started_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    ended_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+
+    caller = db.relationship("User", foreign_keys=[caller_id])
+    callee = db.relationship("User", foreign_keys=[callee_id])
+
+    def _user_summary(self, u):
+        if not u:
+            return {"id": None, "name": "Student", "initials": "SS", "avatar_color": "#4f46e5", "avatar_url": ""}
+        return {
+            "id": u.id,
+            "name": u.name,
+            "initials": "".join(p[0].upper() for p in u.name.split()[:2]) or "SS",
+            "avatar_color": u.avatar_color,
+            "avatar_url": u.avatar_url or "",
+        }
+
+    def to_dict(self):
+        duration_sec = None
+        if self.started_at and self.ended_at:
+            duration_sec = max(0, int((self.ended_at - self.started_at).total_seconds()))
+        return {
+            "id": self.id,
+            "caller_id": self.caller_id,
+            "callee_id": self.callee_id,
+            "caller": self._user_summary(self.caller),
+            "callee": self._user_summary(self.callee),
+            "call_type": self.call_type,
+            "status": self.status,
+            "duration_seconds": duration_sec,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }

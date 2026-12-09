@@ -1,7 +1,7 @@
 from flask import Blueprint, jsonify, request, session
 from flask_bcrypt import Bcrypt
 from app.models import User, UserSkill, db
-from app.routes import current_user, generate_session_token, get_or_create_skill, verify_session_token
+from app.routes import current_user, generate_session_token, get_or_create_skill, login_required, verify_session_token
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 bcrypt = Bcrypt()
@@ -139,3 +139,18 @@ def logout():
     else:
         session.pop("user_id", None)
     return jsonify({"ok": True}), 200
+
+
+@auth_bp.post("/change-password")
+@login_required
+def change_password(user):
+    data = request.get_json(silent=True) or {}
+    current_pw = data.get("current_password") or ""
+    new_pw = data.get("new_password") or ""
+    if not current_pw or not bcrypt.check_password_hash(user.password_hash, current_pw):
+        return jsonify({"error": "Current password is incorrect"}), 401
+    if len(new_pw) < 4:
+        return jsonify({"error": "New password must be at least 4 characters"}), 400
+    user.password_hash = bcrypt.generate_password_hash(new_pw).decode("utf-8")
+    db.session.commit()
+    return jsonify({"ok": True, "message": "Password updated successfully"}), 200

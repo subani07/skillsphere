@@ -21,14 +21,17 @@ const API = {
 
   async request(path, options = {}) {
     const token = API.getToken();
-    const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+    const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
+    const headers = isFormData
+      ? { ...(options.headers || {}) }
+      : { "Content-Type": "application/json", ...(options.headers || {}) };
     if (token) headers["X-Session-Token"] = token;
     const opts = {
       credentials: "same-origin",
       ...options,
       headers,
     };
-    if (opts.body && typeof opts.body !== "string") {
+    if (opts.body && !isFormData && typeof opts.body !== "string") {
       opts.body = JSON.stringify(opts.body);
     }
     const res = await fetch(path, opts);
@@ -112,20 +115,69 @@ const API = {
   listThreads: () => API.request("/api/chat/threads"),
   getProjectMessages: (projectId, markRead = true) =>
     API.request(`/api/chat/project/${projectId}${markRead ? "" : "?mark_read=0"}`),
-  sendProjectMessage: (projectId, content) =>
-    API.request(`/api/chat/project/${projectId}`, {
+  sendProjectMessage: (projectId, content, file = null) => {
+    if (file) {
+      const fd = new FormData();
+      fd.append("content", content || "");
+      fd.append("file", file);
+      return API.request(`/api/chat/project/${projectId}`, { method: "POST", body: fd });
+    }
+    return API.request(`/api/chat/project/${projectId}`, {
       method: "POST",
       body: { content },
-    }),
+    });
+  },
   getDmMessages: (peerId, markRead = true) =>
     API.request(`/api/chat/dm/${peerId}${markRead ? "" : "?mark_read=0"}`),
-  sendDmMessage: (peerId, content) =>
-    API.request(`/api/chat/dm/${peerId}`, { method: "POST", body: { content } }),
+  sendDmMessage: (peerId, content, file = null) => {
+    if (file) {
+      const fd = new FormData();
+      fd.append("content", content || "");
+      fd.append("file", file);
+      return API.request(`/api/chat/dm/${peerId}`, { method: "POST", body: fd });
+    }
+    return API.request(`/api/chat/dm/${peerId}`, { method: "POST", body: { content } });
+  },
   markThreadRead: (type, id, lastMessageId = null) =>
     API.request("/api/chat/read", {
       method: "POST",
       body: { type, id, last_message_id: lastMessageId },
     }),
+  sendTyping: (type, id, isTyping = true) =>
+    API.request("/api/chat/typing", {
+      method: "POST",
+      body: { type, id, is_typing: isTyping },
+    }),
+
+  changePassword: (body) =>
+    API.request("/api/auth/change-password", { method: "POST", body }),
+  uploadAvatar: (file) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return API.request("/api/profile/avatar", { method: "POST", body: fd });
+  },
+  deleteAvatar: () => API.request("/api/profile/avatar", { method: "DELETE" }),
+
+  listSwaps: () => API.request("/api/swaps"),
+  createSwap: (body) => API.request("/api/swaps", { method: "POST", body }),
+  respondSwap: (swapId, decision) =>
+    API.request(`/api/swaps/${swapId}/respond`, {
+      method: "POST",
+      body: { decision },
+    }),
+
+  listNotifications: () => API.request("/api/notifications"),
+  markNotificationsRead: (body) =>
+    API.request("/api/notifications/read", { method: "POST", body }),
+
+  startCall: (body) => API.request("/api/calls/start", { method: "POST", body }),
+  answerCall: (callId, answer) =>
+    API.request(`/api/calls/${callId}/answer`, { method: "POST", body: { answer } }),
+  sendIceCandidate: (callId, candidate) =>
+    API.request(`/api/calls/${callId}/candidate`, { method: "POST", body: { candidate } }),
+  endCall: (callId, reason = "hangup") =>
+    API.request(`/api/calls/${callId}/end`, { method: "POST", body: { reason } }),
+  listCallHistory: () => API.request("/api/calls/history"),
 
   submitReview: (projectId, body) =>
     API.request(`/api/projects/${projectId}/reviews`, { method: "POST", body }),

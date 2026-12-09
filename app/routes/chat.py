@@ -1,12 +1,104 @@
 import json
+import os
 import queue
 import threading
-from flask import Blueprint, Response, jsonify, request, stream_with_context
+import uuid
+from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 from sqlalchemy import or_
+from werkzeug.utils import secure_filename
 from app.models import ChatReadState, Message, Project, TeamMember, User, db
 from app.routes import login_required
 
 chat_bp = Blueprint("chat", __name__, url_prefix="/api/chat")
+
+MAX_CHAT_FILE_BYTES = 15 * 1024 * 1024
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+VIDEO_EXTS = {".mp4", ".mov", ".m4v"}
+AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".m4a", ".aac", ".opus"}
+MEDIA_WEBM_EXTS = {".webm"}
+DOC_EXTS = {".pdf", ".doc", ".docx", ".txt", ".md", ".csv", ".xls", ".xlsx", ".ppt", ".pptx"}
+OTHER_SAFE_EXTS = {".zip", ".json"}
+ALLOWED_CHAT_EXTS = IMAGE_EXTS | VIDEO_EXTS | AUDIO_EXTS | MEDIA_WEBM_EXTS | DOC_EXTS | OTHER_SAFE_EXTS
+
+
+def _classify_attachment(ext, mime):
+    mime_l = (mime or "").lower()
+    if ext in IMAGE_EXTS or mime_l.startswith("image/"):
+        return "image"
+    if ext in AUDIO_EXTS or mime_l.startswith("audio/"):
+        return "audio"
+    if ext in VIDEO_EXTS or mime_l.startswith("video/"):
+        return "video"
+    if ext in MEDIA_WEBM_EXTS:
+        return "audio" if "audio" in mime_l else "video"
+    if ext in DOC_EXTS:
+        return "document"
+    return "file"
+
+
+def _extract_message_payload():
+    """Parse text content and optional file attachment from JSON or multipart form."""
+    file = request.files.get("file") if request.files else None
+    if file and file.filename:
+        content = (request.form.get("content") or "").strip()
+        original_name = os.path.basename(file.filename)
+        _, ext = os.path.splitext(original_name.lower())
+        if ext not in ALLOWED_CHAT_EXTS:
+            return None, (
+                jsonify(
+                    {
+                        "error": "Unsupported file type. Allowed: images, audio, video, PDF/Office/text docs, ZIP/JSON."
+                    }
+                ),
+                400,
+            )
+        raw = file.read(MAX_CHAT_FILE_BYTES + 1)
+        if len(raw) > MAX_CHAT_FILE_BYTES:
+            return None, (jsonify({"error": "Attachment must be 15 MB or smaller"}), 400)
+        if not raw:
+            return None, (jsonify({"error": "Uploaded file is empty"}), 400)
+
+        chat_dir = os.path.join(current_app.static_folder, "uploads", "chat")
+        os.makedirs(chat_dir, exist_ok=True)
+        safe_base = secure_filename(original_name) or f"attachment{ext}"
+        stored_name = f"{uuid.uuid4().hex[:10]}_{safe_base}"
+        with open(os.path.join(chat_dir, stored_name), "wb") as out:
+            out.write(raw)
+
+        mime = file.mimetype or "application/octet-stream"
+        att_type = _classify_attachment(ext, mime)
+        return (
+            {
+                "content": content,
+                "attachment_url": f"/static/uploads/chat/{stored_name}",
+                "attachment_name": original_name[:255],
+                "attachment_type": att_type,
+                "attachment_mime": mime[:100],
+                "attachment_size": len(raw),
+            },
+            None,
+        )
+
+    if request.form:
+        content = (request.form.get("content") or "").strip()
+    else:
+        data = request.get_json(silent=True) or {}
+        content = (data.get("content") or "").strip()
+
+    if not content:
+        return None, (jsonify({"error": "Message or attachment cannot be empty"}), 400)
+
+    return (
+        {
+            "content": content,
+            "attachment_url": "",
+            "attachment_name": "",
+            "attachment_type": "",
+            "attachment_mime": "",
+            "attachment_size": 0,
+        },
+        None,
+    )
 
 _sub_lock = threading.Lock()
 _subscribers = {}  # user_id -> set[queue.Queue]
@@ -133,6 +225,7 @@ def list_threads(user):
                     "name": peer.name,
                     "major": peer.major,
                     "avatar_color": peer.avatar_color,
+                    "avatar_url": peer.avatar_url or "",
                     "initials": "".join(p[0].upper() for p in peer.name.split()[:2]) or "SS",
                     "last_message": msg.to_dict(),
                     "unread_count": unread,
@@ -242,12 +335,11 @@ def send_project_message(user, project_id):
     if not any(m.user_id == user.id for m in project.members):
         return jsonify({"error": "Join the project team to send messages"}), 403
 
-    data = request.get_json(silent=True) or {}
-    content = (data.get("content") or "").strip()
-    if not content:
-        return jsonify({"error": "Message cannot be empty"}), 400
+    payload, err = _extract_message_payload()
+    if err:
+        return err
 
-    msg = Message(sender_id=user.id, project_id=project_id, content=content)
+    msg = Message(sender_id=user.id, project_id=project_id, **payload)
     db.session.add(msg)
     db.session.flush()
     _mark_thread_read(user.id, "project", project_id, msg.id)
@@ -304,12 +396,11 @@ def send_dm_message(user, peer_id):
     if not peer:
         return jsonify({"error": "Recipient not found"}), 404
 
-    data = request.get_json(silent=True) or {}
-    content = (data.get("content") or "").strip()
-    if not content:
-        return jsonify({"error": "Message cannot be empty"}), 400
+    payload, err = _extract_message_payload()
+    if err:
+        return err
 
-    msg = Message(sender_id=user.id, recipient_id=peer_id, content=content)
+    msg = Message(sender_id=user.id, recipient_id=peer_id, **payload)
     db.session.add(msg)
     db.session.flush()
     _mark_thread_read(user.id, "dm", peer_id, msg.id)
@@ -326,3 +417,48 @@ def send_dm_message(user, peer_id):
         },
     )
     return jsonify({"message": msg_dict}), 201
+
+
+@chat_bp.post("/typing")
+@login_required
+def send_typing_indicator(user):
+    data = request.get_json(silent=True) or {}
+    thread_type = data.get("type")
+    thread_id = data.get("id")
+    is_typing = bool(data.get("is_typing", True))
+    if thread_type not in ("dm", "project") or not thread_id:
+        return jsonify({"error": "Invalid typing target"}), 400
+    thread_id = int(thread_id)
+
+    if thread_type == "dm":
+        if thread_id == user.id:
+            return jsonify({"ok": True}), 200
+        _publish_chat_event(
+            [thread_id],
+            {
+                "event": "typing",
+                "thread_type": "dm",
+                "thread_id": user.id,
+                "sender_id": user.id,
+                "sender_name": user.name,
+                "is_typing": is_typing,
+            },
+        )
+    else:
+        project = db.session.get(Project, thread_id)
+        if not project or not any(m.user_id == user.id for m in project.members):
+            return jsonify({"error": "Not a member of this project"}), 403
+        recipient_ids = [m.user_id for m in project.members if m.user_id != user.id]
+        if recipient_ids:
+            _publish_chat_event(
+                recipient_ids,
+                {
+                    "event": "typing",
+                    "thread_type": "project",
+                    "thread_id": thread_id,
+                    "sender_id": user.id,
+                    "sender_name": user.name,
+                    "is_typing": is_typing,
+                },
+            )
+    return jsonify({"ok": True}), 200

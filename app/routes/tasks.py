@@ -1,6 +1,7 @@
 from flask import Blueprint, jsonify, request
 from app.models import ActivityLog, Project, Task, db
 from app.routes import login_required
+from app.routes.notifications import push_notification
 
 tasks_bp = Blueprint("tasks", __name__, url_prefix="/api")
 
@@ -60,6 +61,16 @@ def create_task(user, project_id):
             action=f"Added task '{title}'",
         )
     )
+    if assignee_id and assignee_id != user.id:
+        push_notification(
+            assignee_id,
+            "task",
+            f"{user.name} assigned you a task in {project.title}",
+            title,
+            link_view="workspace",
+            link_data={"projectId": project.id, "projectTab": "tasks"},
+            actor_id=user.id,
+        )
     db.session.commit()
     return jsonify(
         {"task": task.to_dict(), "project_progress": project.compute_progress()}
@@ -78,6 +89,7 @@ def update_task(user, task_id):
 
     data = request.get_json(silent=True) or {}
     old_status = task.status
+    old_assignee = task.assignee_id
 
     if "title" in data and data["title"] is not None:
         t = str(data["title"]).strip()
@@ -110,6 +122,17 @@ def update_task(user, task_id):
                 actor_id=user.id,
                 action=f"Moved '{task.title}' to {task.status.replace('_', ' ')}",
             )
+        )
+
+    if task.assignee_id and task.assignee_id != old_assignee and task.assignee_id != user.id:
+        push_notification(
+            task.assignee_id,
+            "task",
+            f"{user.name} assigned you a task in {project.title}",
+            task.title,
+            link_view="workspace",
+            link_data={"projectId": project.id, "projectTab": "tasks"},
+            actor_id=user.id,
         )
 
     db.session.commit()

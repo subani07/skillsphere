@@ -1,6 +1,7 @@
 from flask import Blueprint, jsonify, request
 from app.models import ActivityLog, PeerReview, Project, User, db
 from app.routes import login_required
+from app.routes.notifications import push_notification
 
 reviews_bp = Blueprint("reviews", __name__, url_prefix="/api")
 
@@ -70,6 +71,15 @@ def submit_peer_review(user, project_id):
             actor_id=user.id,
             action=f"Submitted peer review for {reviewee.name if reviewee else 'teammate'}",
         )
+    )
+    push_notification(
+        reviewee_id,
+        "review",
+        f"{user.name} left you a {overall}★ peer review",
+        f"Project: {project.title}",
+        link_view="profile",
+        link_data={"projectId": project.id},
+        actor_id=user.id,
     )
     db.session.commit()
     return jsonify({"review": review.to_dict()}), 201

@@ -37,11 +37,38 @@ const App = {
   chatThreads: { projectThreads: [], dmThreads: [] },
   unreadBySender: {},
   unreadByProject: {},
+  notifications: [],
+  unreadNotifCount: 0,
+  notifDropdownOpen: false,
+  typingUsers: {}, // { 'dm:7': { name, expiresAt }, ... }
+  _typingLastSentAt: 0,
+  _typingClearTimer: null,
+  chatSearchQuery: "",
+  chatSidebarFilter: "",
+  wsChatSearchQuery: "",
+  _activeHubMessages: [],
+  _activeWsMessages: [],
+  _pendingHubFile: null,
+  _pendingWsFile: null,
+  _mediaRecorder: null,
+  _recChunks: [],
+  _recTarget: null,
+  _recTimer: null,
+  _recSeconds: 0,
+  activeCall: null, // { id, callType, peer, direction, status, muted, camOff, startedAt }
+  _pc: null,
+  _localStream: null,
+  _remoteStream: null,
+  _pendingOffer: null,
+  _pendingIce: [],
+  _callTimerInterval: null,
+  _ringInterval: null,
   _lastFeedKey: null,
   _lastWsFeedKey: null,
   _notifiedMessageIds: new Set(),
   _knownMaxMsgId: 0,
   pendingInvitesCount: 0,
+  pendingSwapsCount: 0,
   unreadChatCount: 0,
 
   _isTabFocused() {
@@ -63,7 +90,12 @@ const App = {
       this.skills = skillsRes.skills || [];
       this.students = studentsRes.students || [];
       this._initBroadcastChannel();
-      await Promise.all([this.refreshInviteCount(), this.refreshChatBadge(true)]);
+      await Promise.all([
+        this.refreshInviteCount(),
+        this.refreshChatBadge(true),
+        this.refreshNotifications(),
+        this.refreshSwapCount(),
+      ]);
       this.startBgPolling();
       this.startChatStream();
       this.renderAuthControls();
@@ -83,7 +115,12 @@ const App = {
     this.students = studentsRes.students || this.students;
     this._notifiedMessageIds.clear();
     this._knownMaxMsgId = 0;
-    await Promise.all([this.refreshInviteCount(), this.refreshChatBadge(true)]);
+    await Promise.all([
+      this.refreshInviteCount(),
+      this.refreshChatBadge(true),
+      this.refreshNotifications(),
+      this.refreshSwapCount(),
+    ]);
     this.startBgPolling();
     this.startChatStream();
     this.renderAuthControls();
@@ -133,6 +170,18 @@ const App = {
           this.handleIncomingMessageEvent(data);
         } else if (data.event === "join_request" && data.sender_id !== this.user.id) {
           this.handleIncomingJoinRequestEvent(data);
+        } else if (data.event === "notification" && data.notification) {
+          this.handleIncomingNotificationEvent(data.notification);
+        } else if (data.event === "typing" && data.sender_id !== this.user.id) {
+          this.handleTypingEvent(data);
+        } else if (data.event === "call_offer") {
+          this.handleIncomingCallOffer(data);
+        } else if (data.event === "call_answer") {
+          this.handleCallAnswer(data);
+        } else if (data.event === "call_candidate") {
+          this.handleCallCandidate(data);
+        } else if (data.event === "call_ended") {
+          this.handleCallEnded(data);
         }
       } catch (_) {
         /* ignore */
@@ -216,6 +265,455 @@ const App = {
     }
   },
 
+  async handleIncomingNotificationEvent(notif) {
+    if (!this.user || !notif) return;
+    await this.refreshNotifications();
+    if (notif.kind === "swap") {
+      await this.refreshSwapCount();
+      if (this.view === "swaps") {
+        this.renderSwaps(document.getElementById("main-content"));
+      }
+    }
+    // Join requests already trigger their own rich toast
+    if (notif.kind !== "join_request" && notif.kind !== "invite") {
+      this.playNotificationTone();
+      this.toast(`${notif.title}${notif.body ? `: ${notif.body}` : ""}`);
+    }
+  },
+
+  handleTypingEvent(ev) {
+    if (!this.user || !ev) return;
+    const key = `${ev.thread_type}:${ev.thread_id}`;
+    if (ev.is_typing) {
+      this.typingUsers[key] = { name: ev.sender_name, expiresAt: Date.now() + 3600 };
+    } else {
+      delete this.typingUsers[key];
+    }
+    this.renderTypingIndicator();
+  },
+
+  renderTypingIndicator() {
+    const now = Date.now();
+    // Prune expired
+    Object.keys(this.typingUsers).forEach((k) => {
+      if (this.typingUsers[k].expiresAt <= now) delete this.typingUsers[k];
+    });
+    const hubEl = document.getElementById("hub-typing-indicator");
+    if (hubEl && this.activeChat) {
+      const entry = this.typingUsers[`${this.activeChat.type}:${this.activeChat.id}`];
+      if (entry) {
+        hubEl.textContent = `${entry.name} is typing...`;
+        hubEl.classList.remove("hidden");
+      } else {
+        hubEl.classList.add("hidden");
+      }
+    }
+    const wsEl = document.getElementById("ws-typing-indicator");
+    if (wsEl && this.view === "workspace" && this.activeProjectId) {
+      const entry = this.typingUsers[`project:${this.activeProjectId}`];
+      if (entry) {
+        wsEl.textContent = `${entry.name} is typing...`;
+        wsEl.classList.remove("hidden");
+      } else {
+        wsEl.classList.add("hidden");
+      }
+    }
+  },
+
+  notifyTyping(type, id, isTyping = true) {
+    if (!this.user || !id) return;
+    const now = Date.now();
+    if (isTyping && now - this._typingLastSentAt < 1800) return;
+    this._typingLastSentAt = isTyping ? now : 0;
+    API.sendTyping(type, id, isTyping).catch(() => {});
+    if (this._typingClearTimer) clearTimeout(this._typingClearTimer);
+    if (isTyping) {
+      this._typingClearTimer = setTimeout(() => {
+        API.sendTyping(type, id, false).catch(() => {});
+      }, 2800);
+    }
+  },
+
+  /* ---------------- WEBRTC AUDIO & VIDEO CALLING ---------------- */
+  _createPeerConnection(callId) {
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+    });
+    pc.onicecandidate = (e) => {
+      if (e.candidate && this.activeCall?.id === callId) {
+        API.sendIceCandidate(callId, e.candidate.toJSON()).catch(() => {});
+      }
+    };
+    pc.ontrack = (e) => {
+      if (!this._remoteStream) this._remoteStream = new MediaStream();
+      e.streams[0]?.getTracks().forEach((tr) => {
+        if (!this._remoteStream.getTracks().some((x) => x.id === tr.id)) {
+          this._remoteStream.addTrack(tr);
+        }
+      });
+      if (!e.streams.length && e.track) {
+        this._remoteStream.addTrack(e.track);
+      }
+      this._attachCallMediaElements();
+    };
+    pc.onconnectionstatechange = () => {
+      if (["failed", "disconnected", "closed"].includes(pc.connectionState) && this.activeCall) {
+        this.hangupCall();
+      }
+    };
+    return pc;
+  },
+
+  _startRingtone() {
+    this._stopRingtone();
+    this.playNotificationTone();
+    this._ringInterval = setInterval(() => this.playNotificationTone(), 2200);
+  },
+
+  _stopRingtone() {
+    if (this._ringInterval) {
+      clearInterval(this._ringInterval);
+      this._ringInterval = null;
+    }
+  },
+
+  async startCall(peerId, callType = "audio") {
+    if (!this.user) {
+      this.showAuthModal("login");
+      return;
+    }
+    if (this.activeCall) {
+      this.toast("You are already in a call", true);
+      return;
+    }
+    if (typeof RTCPeerConnection === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      this.toast("Audio/Video calling requires a WebRTC-capable browser.", true);
+      return;
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: callType === "video",
+      });
+    } catch (_) {
+      this.toast("Microphone/camera permission denied or unavailable.", true);
+      return;
+    }
+
+    const peer =
+      this.students.find((s) => s.id === Number(peerId)) || {
+        id: Number(peerId),
+        name: "Student",
+        initials: "SS",
+        avatar_color: "#4f46e5",
+        avatar_url: "",
+      };
+
+    this._localStream = stream;
+    this._remoteStream = new MediaStream();
+    this._pendingIce = [];
+    this._pc = new RTCPeerConnection({
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+    });
+    stream.getTracks().forEach((tr) => this._pc.addTrack(tr, stream));
+    this._pc.ontrack = (e) => {
+      e.streams[0]?.getTracks().forEach((tr) => this._remoteStream.addTrack(tr));
+      this._attachCallMediaElements();
+    };
+
+    try {
+      const offer = await this._pc.createOffer();
+      await this._pc.setLocalDescription(offer);
+      const res = await API.startCall({
+        callee_id: Number(peerId),
+        call_type: callType,
+        offer: this._pc.localDescription.toJSON(),
+      });
+      const call = res.call;
+      this.activeCall = {
+        id: call.id,
+        callType,
+        peer,
+        direction: "outgoing",
+        status: "ringing",
+        muted: false,
+        camOff: false,
+        startedAt: null,
+      };
+      this._pc.onicecandidate = (e) => {
+        if (e.candidate && this.activeCall?.id === call.id) {
+          API.sendIceCandidate(call.id, e.candidate.toJSON()).catch(() => {});
+        }
+      };
+      this._renderCallOverlay();
+    } catch (err) {
+      this._cleanupCallState();
+      this.toast(err.message, true);
+    }
+  },
+
+  handleIncomingCallOffer(data) {
+    const call = data?.call;
+    if (!call || !this.user || call.callee_id !== this.user.id) return;
+    if (this.activeCall) {
+      API.endCall(call.id, "decline").catch(() => {});
+      return;
+    }
+    this._pendingOffer = data.offer;
+    this._pendingIce = [];
+    this.activeCall = {
+      id: call.id,
+      callType: call.call_type || "audio",
+      peer: call.caller,
+      direction: "incoming",
+      status: "ringing",
+      muted: false,
+      camOff: false,
+      startedAt: null,
+    };
+    this._startRingtone();
+    this._renderCallOverlay();
+  },
+
+  async acceptIncomingCall() {
+    if (!this.activeCall || !this._pendingOffer) return;
+    const call = this.activeCall;
+    this._stopRingtone();
+
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: call.callType === "video",
+      });
+    } catch (_) {
+      this.toast("Microphone/camera permission denied.", true);
+      await this.declineIncomingCall();
+      return;
+    }
+
+    try {
+      this._localStream = stream;
+      this._remoteStream = new MediaStream();
+      this._pc = this._createPeerConnection(call.id);
+      stream.getTracks().forEach((tr) => this._pc.addTrack(tr, stream));
+
+      await this._pc.setRemoteDescription(new RTCSessionDescription(this._pendingOffer));
+      this._pendingOffer = null;
+      for (const cand of this._pendingIce) {
+        await this._pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+      }
+      this._pendingIce = [];
+
+      const answer = await this._pc.createAnswer();
+      await this._pc.setLocalDescription(answer);
+      await API.answerCall(call.id, this._pc.localDescription.toJSON());
+
+      this.activeCall.status = "active";
+      this.activeCall.startedAt = Date.now();
+      this._startCallTimer();
+      this._renderCallOverlay();
+    } catch (err) {
+      this._cleanupCallState();
+      this.toast(err.message || "Failed to connect call", true);
+    }
+  },
+
+  async declineIncomingCall() {
+    if (!this.activeCall) return;
+    const callId = this.activeCall.id;
+    this._cleanupCallState();
+    await API.endCall(callId, "decline").catch(() => {});
+  },
+
+  async handleCallAnswer(data) {
+    if (!this.activeCall || data?.call?.id !== this.activeCall.id || !this._pc) return;
+    try {
+      await this._pc.setRemoteDescription(new RTCSessionDescription(data.answer));
+      for (const cand of this._pendingIce) {
+        await this._pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+      }
+      this._pendingIce = [];
+      this.activeCall.status = "active";
+      this.activeCall.startedAt = Date.now();
+      this._startCallTimer();
+      this._renderCallOverlay();
+    } catch (_) {
+      /* ignore */
+    }
+  },
+
+  async handleCallCandidate(data) {
+    if (!this.activeCall || data?.call_id !== this.activeCall.id || !data.candidate) return;
+    if (this._pc && this._pc.remoteDescription) {
+      await this._pc.addIceCandidate(new RTCIceCandidate(data.candidate)).catch(() => {});
+    } else {
+      this._pendingIce.push(data.candidate);
+    }
+  },
+
+  handleCallEnded(data) {
+    if (!this.activeCall || data?.call?.id !== this.activeCall.id) return;
+    const reason = data.reason === "decline" ? "Call declined" : "Call ended";
+    this._cleanupCallState();
+    this.toast(reason);
+  },
+
+  async hangupCall() {
+    if (!this.activeCall) return;
+    const callId = this.activeCall.id;
+    this._cleanupCallState();
+    await API.endCall(callId, "hangup").catch(() => {});
+  },
+
+  toggleCallMute() {
+    if (!this.activeCall || !this._localStream) return;
+    this.activeCall.muted = !this.activeCall.muted;
+    this._localStream.getAudioTracks().forEach((tr) => {
+      tr.enabled = !this.activeCall.muted;
+    });
+    this._renderCallOverlay();
+  },
+
+  toggleCallCamera() {
+    if (!this.activeCall || !this._localStream) return;
+    this.activeCall.camOff = !this.activeCall.camOff;
+    this._localStream.getVideoTracks().forEach((tr) => {
+      tr.enabled = !this.activeCall.camOff;
+    });
+    this._renderCallOverlay();
+  },
+
+  _startCallTimer() {
+    if (this._callTimerInterval) clearInterval(this._callTimerInterval);
+    this._callTimerInterval = setInterval(() => {
+      const el = document.getElementById("call-duration-label");
+      if (!el || !this.activeCall?.startedAt) return;
+      const secs = Math.floor((Date.now() - this.activeCall.startedAt) / 1000);
+      const m = String(Math.floor(secs / 60)).padStart(2, "0");
+      const s = String(secs % 60).padStart(2, "0");
+      el.textContent = `${m}:${s}`;
+    }, 1000);
+  },
+
+  _attachCallMediaElements() {
+    const remoteVideo = document.getElementById("call-remote-video");
+    const remoteAudio = document.getElementById("call-remote-audio");
+    const localVideo = document.getElementById("call-local-video");
+    if (remoteVideo && this._remoteStream) {
+      remoteVideo.srcObject = this._remoteStream;
+    }
+    if (remoteAudio && this._remoteStream) {
+      remoteAudio.srcObject = this._remoteStream;
+    }
+    if (localVideo && this._localStream) {
+      localVideo.srcObject = this._localStream;
+    }
+  },
+
+  _renderCallOverlay() {
+    const root = document.getElementById("call-root");
+    if (!root) return;
+    const c = this.activeCall;
+    if (!c) {
+      root.classList.add("hidden");
+      root.innerHTML = "";
+      return;
+    }
+    root.classList.remove("hidden");
+    const peer = c.peer || {};
+    const statusText =
+      c.status === "ringing"
+        ? c.direction === "incoming"
+          ? `Incoming ${c.callType === "video" ? "Video" : "Audio"} Call...`
+          : "Ringing..."
+        : "Connected";
+    const avatarInner = peer.avatar_url
+      ? `<img class="avatar-img" src="${esc(peer.avatar_url)}" alt="" />`
+      : esc(peer.initials || "SS");
+
+    root.innerHTML = `
+      <div class="call-card">
+        <div class="row-between">
+          <div class="row-gap">
+            <div class="avatar avatar-sm" style="background:${esc(peer.avatar_color || "#4f46e5")}">${avatarInner}</div>
+            <div>
+              <div style="font-weight:700">${esc(peer.name || "Student")}</div>
+              <div style="font-size:0.78rem;color:#cbd5e1">
+                ${statusText} ${c.status === "active" ? `· <span id="call-duration-label">00:00</span>` : ""}
+              </div>
+            </div>
+          </div>
+          <span class="chip" style="background:rgba(255,255,255,0.12);color:#fff;border-color:transparent">
+            ${c.callType === "video" ? "📹 Video" : "📞 Audio"}
+          </span>
+        </div>
+
+        <div class="call-stage">
+          ${
+            c.callType === "video" && c.status === "active"
+              ? `<video id="call-remote-video" class="call-remote-video" autoplay playsinline></video>
+                 <video id="call-local-video" class="call-local-video" autoplay muted playsinline></video>`
+              : `<div class="avatar avatar-lg" style="width:86px;height:86px;font-size:1.7rem;background:${esc(peer.avatar_color || "#4f46e5")}">${avatarInner}</div>
+                 <div style="margin-top:0.8rem;font-weight:700;font-size:1.1rem">${esc(peer.name || "Student")}</div>
+                 <div style="font-size:0.85rem;color:#94a3b8;margin-top:0.2rem">${statusText}</div>
+                 <audio id="call-remote-audio" autoplay></audio>`
+          }
+        </div>
+
+        <div class="call-controls">
+          ${
+            c.status === "ringing" && c.direction === "incoming"
+              ? `<button class="call-btn-circle call-btn-accept" onclick="App.acceptIncomingCall()">📞 Accept</button>
+                 <button class="call-btn-circle call-btn-end" onclick="App.declineIncomingCall()">✕ Decline</button>`
+              : `${
+                   c.status === "active"
+                     ? `<button class="call-btn-circle call-btn-neutral ${c.muted ? "active" : ""}" onclick="App.toggleCallMute()">
+                          ${c.muted ? "🔇 Unmute" : "🎙️ Mute"}
+                        </button>`
+                     : ""
+                 }
+                 ${
+                   c.status === "active" && c.callType === "video"
+                     ? `<button class="call-btn-circle call-btn-neutral ${c.camOff ? "active" : ""}" onclick="App.toggleCallCamera()">
+                          ${c.camOff ? "📷 Camera On" : "📷 Camera Off"}
+                        </button>`
+                     : ""
+                 }
+                 <button class="call-btn-circle call-btn-end" onclick="App.hangupCall()">📵 End Call</button>`
+          }
+        </div>
+      </div>
+    `;
+    this._attachCallMediaElements();
+  },
+
+  _cleanupCallState() {
+    this._stopRingtone();
+    if (this._callTimerInterval) {
+      clearInterval(this._callTimerInterval);
+      this._callTimerInterval = null;
+    }
+    if (this._localStream) {
+      this._localStream.getTracks().forEach((tr) => tr.stop());
+      this._localStream = null;
+    }
+    if (this._pc) {
+      try {
+        this._pc.close();
+      } catch (_) {
+        /* ignore */
+      }
+      this._pc = null;
+    }
+    this._remoteStream = null;
+    this._pendingOffer = null;
+    this._pendingIce = [];
+    this.activeCall = null;
+    this._renderCallOverlay();
+  },
+
   onTabBecameActive() {
     if (!this.user) return;
     if (this.view === "messages") {
@@ -242,10 +740,190 @@ const App = {
     this.bgPollTimer = setInterval(() => {
       if (!this.user) return;
       this.refreshInviteCount();
+      this.refreshNotifications();
+      this.refreshSwapCount();
+      this.renderTypingIndicator();
       if (this.view !== "messages") {
         this.refreshChatBadge(false);
       }
     }, 5000);
+  },
+
+  async refreshSwapCount() {
+    if (!this.user) {
+      this.pendingSwapsCount = 0;
+      const badge = document.getElementById("nav-swap-badge");
+      if (badge) badge.classList.add("hidden");
+      return;
+    }
+    try {
+      const data = await API.listSwaps();
+      this.pendingSwapsCount = data.counts?.pending_incoming || 0;
+      const badge = document.getElementById("nav-swap-badge");
+      if (badge) {
+        badge.textContent = this.pendingSwapsCount;
+        badge.classList.toggle("hidden", this.pendingSwapsCount === 0);
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  },
+
+  async refreshNotifications() {
+    if (!this.user) {
+      this.notifications = [];
+      this.unreadNotifCount = 0;
+      this._syncBellBadge();
+      return;
+    }
+    try {
+      const data = await API.listNotifications();
+      this.notifications = data.notifications || [];
+      this.unreadNotifCount = data.unread_count || 0;
+      this._syncBellBadge();
+      if (this.notifDropdownOpen) this._renderNotifDropdown();
+    } catch (_) {
+      /* ignore */
+    }
+  },
+
+  _syncBellBadge() {
+    const wrap = document.getElementById("notif-bell-wrap");
+    const badge = document.getElementById("notif-bell-badge");
+    if (wrap) wrap.classList.toggle("hidden", !this.user);
+    const total = (this.unreadNotifCount || 0) + (this.unreadChatCount || 0);
+    if (badge) {
+      badge.textContent = total;
+      badge.classList.toggle("hidden", total === 0);
+    }
+  },
+
+  toggleNotifDropdown(event) {
+    if (event) event.stopPropagation();
+    const dd = document.getElementById("notif-dropdown");
+    if (!dd) return;
+    this.notifDropdownOpen = !this.notifDropdownOpen;
+    dd.classList.toggle("hidden", !this.notifDropdownOpen);
+    if (this.notifDropdownOpen) {
+      this._renderNotifDropdown();
+      this.refreshNotifications();
+    }
+  },
+
+  closeNotifDropdown() {
+    this.notifDropdownOpen = false;
+    const dd = document.getElementById("notif-dropdown");
+    if (dd) dd.classList.add("hidden");
+  },
+
+  _renderNotifDropdown() {
+    const dd = document.getElementById("notif-dropdown");
+    if (!dd) return;
+    const unreadDmThreads = (this.chatThreads.dmThreads || []).filter((t) => t.unread_count > 0);
+    const unreadProjThreads = (this.chatThreads.projectThreads || []).filter((t) => t.unread_count > 0);
+    const hasUnreadMsgs = unreadDmThreads.length > 0 || unreadProjThreads.length > 0 || this.unreadChatCount > 0;
+
+    dd.innerHTML = `
+      <div class="row-between" style="padding:0.2rem 0.3rem 0.55rem;border-bottom:1px solid var(--border);margin-bottom:0.5rem">
+        <strong style="font-size:0.9rem">Notifications</strong>
+        ${
+          this.unreadNotifCount > 0
+            ? `<button class="btn btn-sm" style="padding:0.18rem 0.55rem;font-size:0.74rem" onclick="App.markAllNotificationsRead(event)">Mark All Read</button>`
+            : `<span class="muted" style="font-size:0.74rem">Up to date</span>`
+        }
+      </div>
+      ${
+        hasUnreadMsgs
+          ? `<div style="margin-bottom:0.5rem">
+               <div class="muted" style="font-size:0.7rem;font-weight:700;text-transform:uppercase;margin-bottom:0.25rem">Unread Messages</div>
+               ${unreadDmThreads
+                 .map(
+                   (t) => `
+                   <div class="notif-item unread" onclick="App.closeNotifDropdown(); App.openDm(${t.id})">
+                     <div class="avatar avatar-sm" style="background:${esc(t.avatar_color)}">${esc(t.initials)}</div>
+                     <div style="flex:1;min-width:0">
+                       <div style="font-size:0.82rem;font-weight:700">${esc(t.name)} (${t.unread_count} unread)</div>
+                       <div class="muted" style="font-size:0.76rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.last_message?.content || "")}</div>
+                     </div>
+                   </div>`
+                 )
+                 .join("")}
+               ${unreadProjThreads
+                 .map(
+                   (t) => `
+                   <div class="notif-item unread" onclick="App.closeNotifDropdown(); App.openNotificationChat('project', ${t.id}, '${esc(t.name)}')">
+                     <div class="avatar avatar-sm" style="background:var(--primary)">#</div>
+                     <div style="flex:1;min-width:0">
+                       <div style="font-size:0.82rem;font-weight:700">#${esc(t.name)} (${t.unread_count} unread)</div>
+                       <div class="muted" style="font-size:0.76rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.last_message?.content || "")}</div>
+                     </div>
+                   </div>`
+                 )
+                 .join("")}
+             </div>`
+          : ""
+      }
+      <div class="muted" style="font-size:0.7rem;font-weight:700;text-transform:uppercase;margin-bottom:0.25rem">Activity &amp; Requests</div>
+      ${
+        this.notifications.length
+          ? this.notifications
+              .slice(0, 15)
+              .map(
+                (n) => `
+              <div class="notif-item ${n.is_read ? "" : "unread"}" onclick="App.openNotificationItem(${n.id})">
+                <div class="avatar avatar-sm" style="background:${esc(n.actor_avatar_color || "#4f46e5")}">
+                  ${n.actor_avatar_url ? `<img class="avatar-img" src="${esc(n.actor_avatar_url)}" alt="" />` : esc(n.actor_initials || "SS")}
+                </div>
+                <div style="flex:1;min-width:0">
+                  <div style="font-size:0.81rem;font-weight:${n.is_read ? "600" : "700"}">${esc(n.title)}</div>
+                  ${n.body ? `<div class="muted" style="font-size:0.75rem">${esc(n.body)}</div>` : ""}
+                </div>
+              </div>`
+              )
+              .join("")
+          : `<div class="muted" style="padding:0.6rem 0.3rem;font-size:0.81rem">No activity notifications yet.</div>`
+      }
+    `;
+  },
+
+  async markAllNotificationsRead(event) {
+    if (event) event.stopPropagation();
+    try {
+      const data = await API.markNotificationsRead({ all: true });
+      this.unreadNotifCount = data.unread_count || 0;
+      this.notifications = this.notifications.map((n) => ({ ...n, is_read: true }));
+      this._syncBellBadge();
+      this._renderNotifDropdown();
+    } catch (err) {
+      this.toast(err.message, true);
+    }
+  },
+
+  async openNotificationItem(notifId) {
+    const n = this.notifications.find((item) => item.id === notifId);
+    this.closeNotifDropdown();
+    if (!n) return;
+    if (!n.is_read) {
+      API.markNotificationsRead({ notification_id: notifId })
+        .then((d) => {
+          n.is_read = true;
+          this.unreadNotifCount = d.unread_count || 0;
+          this._syncBellBadge();
+        })
+        .catch(() => {});
+    }
+    const ld = n.link_data || {};
+    if (n.link_view === "workspace" && ld.projectId) {
+      this.openWorkspace(ld.projectId, ld.projectTab || "overview");
+    } else if (n.link_view === "swaps") {
+      this.navigate("swaps");
+    } else if (n.link_view === "profile") {
+      this.navigate("profile");
+    } else if (n.link_view === "messages" && ld.type && ld.id) {
+      this.openNotificationChat(ld.type, ld.id, ld.title);
+    } else {
+      this.navigate(n.link_view || "matchmaker");
+    }
   },
 
   clearChatSession() {
@@ -323,9 +1001,12 @@ const App = {
     if (!u) return "";
     const count = this.unreadBySender[u.id] || 0;
     const cls = sizeClass ? `avatar ${sizeClass}` : "avatar";
+    const inner = u.avatar_url
+      ? `<img class="avatar-img" src="${esc(u.avatar_url)}" alt="${esc(u.name || "Avatar")}" />`
+      : esc(u.initials || "SS");
     return `
       <div class="avatar-wrap" data-wa-avatar-uid="${u.id}">
-        <div class="${cls}" style="background:${esc(u.avatar_color || "#4f46e5")}">${esc(u.initials || "SS")}</div>
+        <div class="${cls}" style="background:${esc(u.avatar_color || "#4f46e5")}">${inner}</div>
         ${
           count > 0
             ? `<span class="wa-badge" title="${count} unread message(s) — click to open" onclick="event.stopPropagation(); App.openDm(${u.id})">💬 ${count}</span>`
@@ -342,6 +1023,7 @@ const App = {
       badge.textContent = this.unreadChatCount;
       badge.classList.toggle("hidden", this.unreadChatCount === 0);
     }
+    this._syncBellBadge();
     const base = "SkillSphere — Student Collaboration & Project Marketplace";
     document.title = this.unreadChatCount > 0 ? `(${this.unreadChatCount}) ${base}` : base;
   },
@@ -478,7 +1160,7 @@ const App = {
         <div class="avatar avatar-sm" style="background:${esc(msg.sender_color || "#4f46e5")}">${esc(msg.sender_initials || "SS")}</div>
         <div style="flex:1;min-width:0">
           <div style="font-weight:700;font-size:0.83rem">${esc(headerText)}</div>
-          <div class="muted" style="font-size:0.8rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:0.4rem">${esc(msg.content)}</div>
+          <div class="muted" style="font-size:0.8rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:0.4rem">${esc(this.formatMessagePreview(msg))}</div>
           <div class="row-gap">
             <button class="btn btn-primary btn-sm" style="padding:0.2rem 0.65rem;font-size:0.74rem" data-open-chat>Open Chat</button>
             <button class="btn btn-sm" style="padding:0.2rem 0.55rem;font-size:0.74rem" data-dismiss>Dismiss</button>
@@ -504,7 +1186,7 @@ const App = {
           ev.thread_type === "project"
             ? `${msg.sender_name} (#${ev.thread_title || "Team Chat"})`
             : `Message from ${msg.sender_name}`;
-        const n = new Notification(title, { body: msg.content });
+        const n = new Notification(title, { body: this.formatMessagePreview(msg) });
         n.onclick = () => {
           window.focus();
           this.openNotificationChat(ev.thread_type, ev.thread_id, ev.thread_title || msg.sender_name);
@@ -612,7 +1294,9 @@ const App = {
         </optgroup>
         <option value="__login__">Sign In with Email &amp; Password...</option>
       </select>
-      <div class="avatar avatar-sm" style="background:${esc(this.user.avatar_color)}" onclick="App.navigate('profile')" title="${esc(this.user.name)}">${esc(this.user.initials)}</div>
+      <div class="avatar avatar-sm" style="background:${esc(this.user.avatar_color)}" onclick="App.navigate('profile')" title="${esc(this.user.name)}">
+        ${this.user.avatar_url ? `<img class="avatar-img" src="${esc(this.user.avatar_url)}" alt="${esc(this.user.name)}" />` : esc(this.user.initials)}
+      </div>
       <button class="btn btn-sm" onclick="App.logout()">Logout</button>
     `;
   },
@@ -645,7 +1329,12 @@ const App = {
     await API.logout();
     this.user = null;
     this.setChatBadge(0);
-    await this.refreshInviteCount();
+    await Promise.all([
+      this.refreshInviteCount(),
+      this.refreshNotifications(),
+      this.refreshSwapCount(),
+    ]);
+    this.closeNotifDropdown();
     this.renderAuthControls();
     this.render();
   },
@@ -656,6 +1345,7 @@ const App = {
     if (this.view === "marketplace") return this.renderMarketplace(main);
     if (this.view === "workspace") return this.renderWorkspace(main);
     if (this.view === "students") return this.renderStudents(main);
+    if (this.view === "swaps") return this.renderSwaps(main);
     if (this.view === "messages") return this.renderMessages(main);
     if (this.view === "profile") return this.renderProfile(main);
     if (this.view === "my-projects") return this.renderMyProjects(main);
@@ -829,9 +1519,10 @@ const App = {
           ${m.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}
         </ul>
 
-        <div class="row-gap" style="margin-top:0.9rem;justify-content:flex-end">
+        <div class="row-gap" style="margin-top:0.9rem;justify-content:flex-end;flex-wrap:wrap">
           <button class="btn btn-sm" onclick="App.showStudentModal(${u.id})">Profile</button>
           <button class="btn btn-sm" data-wa-btn-uid="${u.id}" onclick="App.openDm(${u.id})">Message${this.unreadBySender[u.id] ? `<span class="wa-btn-pill">${this.unreadBySender[u.id]}</span>` : ""}</button>
+          <button class="btn btn-sm" onclick="App.showProposeSwapModal(${u.id}, '${esc(m.skills_you_offer_they_want[0]?.name || "")}', '${esc(m.skills_they_offer_you_want[0]?.name || "")}')">Schedule Swap</button>
           <button class="btn btn-primary btn-sm" onclick="App.showInviteModal(${u.id}, '${esc(u.name)}')">Invite to Project</button>
         </div>
       </div>
@@ -1470,30 +2161,53 @@ const App = {
     }
     const res = await API.getProjectMessages(p.id);
     const msgs = res.messages || [];
+    this._activeWsMessages = msgs;
+    this.wsChatSearchQuery = "";
     this._lastWsFeedKey = `${p.id}:${msgs.length}:${msgs[msgs.length - 1]?.id || 0}`;
 
     body.innerHTML = `
       <div class="chat-panel">
-        <div style="padding:0.8rem 1rem;border-bottom:1px solid var(--border);font-weight:700">
-          # ${esc(p.title)} — Team Channel
+        <div class="chat-panel-header">
+          <span style="font-weight:700"># ${esc(p.title)} — Team Channel</span>
+          <input class="input chat-search-input" type="search" placeholder="Search messages..." value=""
+            oninput="App.setWsChatSearch(this.value)" />
         </div>
         <div class="chat-messages" id="ws-chat-feed">
-          ${this.renderMessageList(msgs)}
+          ${this.renderMessageList(msgs, this.wsChatSearchQuery)}
         </div>
+        <div class="typing-indicator hidden" id="ws-typing-indicator"></div>
+        <div class="chat-attach-preview hidden" id="ws-attach-preview"></div>
         <form class="chat-input-bar" onsubmit="event.preventDefault(); App.sendWsMessage(${p.id}, this)">
-          <input class="input" name="content" placeholder="Message your project teammates..." style="flex:1" required />
+          <input type="file" id="ws-file-input" hidden accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.md,.csv,.xls,.xlsx,.ppt,.pptx,.zip,.json"
+            onchange="App.stageChatFile('ws', this.files[0]); this.value='';" />
+          <button class="chat-icon-btn" type="button" title="Attach image, video, document, or file"
+            onclick="document.getElementById('ws-file-input').click()">📎</button>
+          <button class="chat-icon-btn" type="button" id="ws-mic-btn" title="Record voice / audio message"
+            onclick="App.toggleVoiceRecording('ws')">🎤</button>
+          <input class="input" name="content" placeholder="Message or add caption..." style="flex:1"
+            oninput="App.notifyTyping('project', ${p.id}, this.value.trim().length > 0)" />
           <button class="btn btn-primary" type="submit">Send</button>
         </form>
       </div>
     `;
+    this._renderAttachmentPreview("ws");
     const feed = document.getElementById("ws-chat-feed");
     feed.scrollTop = feed.scrollHeight;
+    this.renderTypingIndicator();
     this.refreshChatBadge();
 
     if (this.chatPollTimer) {
       clearInterval(this.chatPollTimer);
     }
     this.chatPollTimer = setInterval(() => this.pollWsChat(p.id), 2500);
+  },
+
+  setWsChatSearch(q) {
+    this.wsChatSearchQuery = q || "";
+    const feed = document.getElementById("ws-chat-feed");
+    if (feed) {
+      feed.innerHTML = this.renderMessageList(this._activeWsMessages || [], this.wsChatSearchQuery);
+    }
   },
 
   async pollWsChat(projectId) {
@@ -1509,12 +2223,13 @@ const App = {
         return;
       }
       const msgs = res.messages || [];
+      this._activeWsMessages = msgs;
       const key = `${projectId}:${msgs.length}:${msgs[msgs.length - 1]?.id || 0}`;
       if (key !== this._lastWsFeedKey) {
         const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
         this._lastWsFeedKey = key;
-        feed.innerHTML = this.renderMessageList(msgs);
-        if (nearBottom) feed.scrollTop = feed.scrollHeight;
+        feed.innerHTML = this.renderMessageList(msgs, this.wsChatSearchQuery);
+        if (nearBottom && !this.wsChatSearchQuery) feed.scrollTop = feed.scrollHeight;
         this.refreshChatBadge(false);
       }
     } catch (_) {
@@ -1522,9 +2237,177 @@ const App = {
     }
   },
 
-  renderMessageList(msgs) {
+  _highlightText(text, query) {
+    const raw = text == null ? "" : String(text);
+    const q = (query || "").trim();
+    if (!q) return esc(raw);
+    const escapedRaw = esc(raw);
+    const safeQ = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return escapedRaw.replace(new RegExp(`(${safeQ})`, "gi"), `<mark class="msg-highlight">$1</mark>`);
+  },
+
+  formatFileSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (!n) return "";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  },
+
+  formatMessagePreview(m) {
+    if (!m) return "";
+    if (m.content) return m.content;
+    if (!m.attachment_url) return "";
+    const icons = { image: "🖼", video: "🎬", audio: "🎤", document: "📄", file: "📎" };
+    return `${icons[m.attachment_type] || "📎"} ${m.attachment_name || "Attachment"}`;
+  },
+
+  renderAttachment(m) {
+    if (!m.attachment_url) return "";
+    const url = esc(m.attachment_url);
+    const name = esc(m.attachment_name || "Attachment");
+    const size = this.formatFileSize(m.attachment_size);
+    if (m.attachment_type === "image") {
+      return `
+        <div class="msg-attachment">
+          <a href="${url}" target="_blank" rel="noopener noreferrer">
+            <img class="msg-att-img" src="${url}" alt="${name}" />
+          </a>
+        </div>`;
+    }
+    if (m.attachment_type === "video") {
+      return `
+        <div class="msg-attachment">
+          <video class="msg-att-video" controls preload="metadata" src="${url}"></video>
+        </div>`;
+    }
+    if (m.attachment_type === "audio") {
+      return `
+        <div class="msg-attachment">
+          <audio class="msg-att-audio" controls preload="metadata" src="${url}"></audio>
+        </div>`;
+    }
+    const icon = m.attachment_type === "document" ? "📄" : "📦";
+    return `
+      <div class="msg-attachment">
+        <a class="msg-att-doc" href="${url}" download="${name}" target="_blank" rel="noopener noreferrer">
+          <span style="font-size:1.15rem">${icon}</span>
+          <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+            <strong style="display:block;overflow:hidden;text-overflow:ellipsis">${name}</strong>
+            ${size ? `<span class="muted" style="font-size:0.72rem">${size} · Download</span>` : `<span class="muted" style="font-size:0.72rem">Download</span>`}
+          </span>
+        </a>
+      </div>`;
+  },
+
+  stageChatFile(target, file) {
+    if (!file) return;
+    if (file.size > 15 * 1024 * 1024) {
+      this.toast("Attachment must be 15 MB or smaller", true);
+      return;
+    }
+    if (target === "ws") this._pendingWsFile = file;
+    else this._pendingHubFile = file;
+    this._renderAttachmentPreview(target);
+  },
+
+  clearStagedChatFile(target) {
+    if (target === "ws") this._pendingWsFile = null;
+    else this._pendingHubFile = null;
+    this._renderAttachmentPreview(target);
+  },
+
+  _renderAttachmentPreview(target) {
+    const file = target === "ws" ? this._pendingWsFile : this._pendingHubFile;
+    const box = document.getElementById(target === "ws" ? "ws-attach-preview" : "hub-attach-preview");
+    if (!box) return;
+    if (!file) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    const sizeStr = this.formatFileSize(file.size);
+    box.classList.remove("hidden");
+    box.innerHTML = `
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+        📎 <strong>${esc(file.name)}</strong>${sizeStr ? ` <span class="muted">(${sizeStr})</span>` : ""}
+      </span>
+      <button type="button" class="btn btn-sm" style="padding:0.15rem 0.5rem" onclick="App.clearStagedChatFile('${target}')">✕</button>
+    `;
+  },
+
+  async toggleVoiceRecording(target) {
+    if (this._mediaRecorder && this._mediaRecorder.state === "recording") {
+      this._mediaRecorder.stop();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+      this.toast("Voice recording is not supported in this browser — attach an audio file via 📎 instead.", true);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mime = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+      const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      this._recChunks = [];
+      this._recTarget = target;
+      this._recSeconds = 0;
+      this._mediaRecorder = recorder;
+
+      const micBtn = document.getElementById(target === "ws" ? "ws-mic-btn" : "hub-mic-btn");
+      const updateBtn = () => {
+        if (micBtn) {
+          micBtn.classList.add("recording");
+          micBtn.textContent = `⏹ ${this._recSeconds}s`;
+        }
+      };
+      updateBtn();
+      this._recTimer = setInterval(() => {
+        this._recSeconds += 1;
+        updateBtn();
+      }, 1000);
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) this._recChunks.push(e.data);
+      };
+      recorder.onstop = () => {
+        clearInterval(this._recTimer);
+        this._recTimer = null;
+        stream.getTracks().forEach((tr) => tr.stop());
+        if (micBtn) {
+          micBtn.classList.remove("recording");
+          micBtn.textContent = "🎤";
+        }
+        const blobType = recorder.mimeType || "audio/webm";
+        const ext = blobType.includes("ogg") ? "ogg" : "webm";
+        const blob = new Blob(this._recChunks, { type: blobType });
+        if (blob.size > 0) {
+          const file = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: blobType });
+          this.stageChatFile(this._recTarget, file);
+        }
+        this._mediaRecorder = null;
+      };
+      recorder.start();
+    } catch (_) {
+      this.toast("Microphone permission denied or unavailable.", true);
+    }
+  },
+
+  renderMessageList(msgs, searchQuery = "") {
     if (!msgs.length) return `<div class="muted">No messages yet. Say hello to start collaborating!</div>`;
-    return msgs
+    const q = (searchQuery || "").trim().toLowerCase();
+    const filtered = q
+      ? msgs.filter(
+          (m) =>
+            (m.content || "").toLowerCase().includes(q) ||
+            (m.sender_name || "").toLowerCase().includes(q) ||
+            (m.attachment_name || "").toLowerCase().includes(q)
+        )
+      : msgs;
+    if (!filtered.length) {
+      return `<div class="muted">No messages matching "${esc(searchQuery)}".</div>`;
+    }
+    return filtered
       .map((m) => {
         const mine = this.user && m.sender_id === this.user.id;
         const timeStr = m.created_at
@@ -1533,7 +2416,8 @@ const App = {
         return `
           <div class="msg-bubble ${mine ? "msg-mine" : ""}">
             <div class="msg-meta">${esc(m.sender_name)}${timeStr ? ` · ${esc(timeStr)}` : ""}</div>
-            <div>${esc(m.content)}</div>
+            ${m.content ? `<div>${this._highlightText(m.content, q)}</div>` : ""}
+            ${this.renderAttachment(m)}
           </div>
         `;
       })
@@ -1542,9 +2426,13 @@ const App = {
 
   async sendWsMessage(projectId, form) {
     const content = form.content.value.trim();
-    if (!content) return;
+    const file = this._pendingWsFile;
+    if (!content && !file) return;
     try {
-      const sent = await API.sendProjectMessage(projectId, content);
+      this.notifyTyping("project", projectId, false);
+      const sent = await API.sendProjectMessage(projectId, content, file);
+      this._pendingWsFile = null;
+      this._renderAttachmentPreview("ws");
       this._broadcastChatMessage({
         event: "new_message",
         thread_type: "project",
@@ -1555,9 +2443,10 @@ const App = {
       form.content.value = "";
       const res = await API.getProjectMessages(projectId);
       const msgs = res.messages || [];
+      this._activeWsMessages = msgs;
       this._lastWsFeedKey = `${projectId}:${msgs.length}:${msgs[msgs.length - 1]?.id || 0}`;
       const feed = document.getElementById("ws-chat-feed");
-      feed.innerHTML = this.renderMessageList(msgs);
+      feed.innerHTML = this.renderMessageList(msgs, this.wsChatSearchQuery);
       feed.scrollTop = feed.scrollHeight;
       this.refreshChatBadge(false);
     } catch (err) {
@@ -1715,13 +2604,14 @@ const App = {
                 ${s.discord_handle ? `<div>💬 ${esc(s.discord_handle)}</div>` : ""}
               </div>
             </div>
-            <div class="row-between" style="border-top:1px solid var(--border);padding-top:0.7rem">
-              <span class="muted">${s.availability_hours}h/wk · ${s.project_count} projects</span>
+            <div class="row-between" style="border-top:1px solid var(--border);padding-top:0.7rem;flex-wrap:wrap;gap:0.4rem">
+              <span class="muted">${s.availability_hours}h/wk · ${s.project_count} projects${s.completed_swaps ? ` · ${s.completed_swaps} swaps` : ""}</span>
               <div class="row-gap">
                 <button class="btn btn-sm" onclick="App.showStudentModal(${s.id})">View</button>
                 ${
                   this.user && this.user.id !== s.id
-                    ? `<button class="btn btn-primary btn-sm" data-wa-btn-uid="${s.id}" onclick="App.openDm(${s.id})">Chat${this.unreadBySender[s.id] ? `<span class="wa-btn-pill">${this.unreadBySender[s.id]}</span>` : ""}</button>`
+                    ? `<button class="btn btn-sm" onclick="App.showProposeSwapModal(${s.id})">Swap</button>
+                       <button class="btn btn-primary btn-sm" data-wa-btn-uid="${s.id}" onclick="App.openDm(${s.id})">Chat${this.unreadBySender[s.id] ? `<span class="wa-btn-pill">${this.unreadBySender[s.id]}</span>` : ""}</button>`
                     : ""
                 }
               </div>
@@ -1780,11 +2670,23 @@ const App = {
       (s) => s.id !== this.user.id && !dmIds.has(s.id) && s.id !== pendingDmPeer?.id
     );
 
+    const f = (this.chatSidebarFilter || "").trim().toLowerCase();
+    const filteredProjects = f
+      ? projectThreads.filter((t) => (t.name || "").toLowerCase().includes(f))
+      : projectThreads;
+    const filteredDms = f
+      ? dmThreads.filter((t) => (t.name || "").toLowerCase().includes(f))
+      : dmThreads;
+
     return `
+      <div style="margin-bottom:0.7rem">
+        <input class="input w-full" type="search" placeholder="Filter conversations..." value="${esc(this.chatSidebarFilter || "")}"
+          oninput="App.setChatSidebarFilter(this.value)" style="padding:0.38rem 0.65rem;font-size:0.8rem" />
+      </div>
       <div class="muted" style="font-weight:700;font-size:0.74rem;text-transform:uppercase;margin-bottom:0.4rem">Project Channels</div>
       ${
-        projectThreads.length
-          ? projectThreads
+        filteredProjects.length
+          ? filteredProjects
               .map(
                 (t) => `
             <div class="chat-thread-item ${this.activeChat?.type === "project" && this.activeChat.id === t.id ? "active" : ""} ${t.unread_count ? "unread" : ""}"
@@ -1805,7 +2707,9 @@ const App = {
       ${
         pendingDmPeer
           ? `<div class="chat-thread-item active" onclick="App.selectChat('dm', ${pendingDmPeer.id})">
-              <div class="avatar avatar-sm" style="background:${esc(pendingDmPeer.avatar_color)}">${esc(pendingDmPeer.initials)}</div>
+              <div class="avatar avatar-sm" style="background:${esc(pendingDmPeer.avatar_color)}">
+                ${pendingDmPeer.avatar_url ? `<img class="avatar-img" src="${esc(pendingDmPeer.avatar_url)}" alt="" />` : esc(pendingDmPeer.initials)}
+              </div>
               <div style="overflow:hidden;flex:1">
                 <div style="font-weight:600;font-size:0.86rem">${esc(pendingDmPeer.name)}</div>
                 <div class="muted" style="font-size:0.73rem">New conversation</div>
@@ -1814,16 +2718,18 @@ const App = {
           : ""
       }
       ${
-        dmThreads.length || pendingDmPeer
-          ? dmThreads
+        filteredDms.length || pendingDmPeer
+          ? filteredDms
               .map(
                 (t) => `
             <div class="chat-thread-item ${this.activeChat?.type === "dm" && this.activeChat.id === t.id ? "active" : ""} ${t.unread_count ? "unread" : ""}"
               onclick="App.selectChat('dm', ${t.id})">
-              <div class="avatar avatar-sm" style="background:${esc(t.avatar_color)}">${esc(t.initials)}</div>
+              <div class="avatar avatar-sm" style="background:${esc(t.avatar_color)}">
+                ${t.avatar_url ? `<img class="avatar-img" src="${esc(t.avatar_url)}" alt="" />` : esc(t.initials)}
+              </div>
               <div style="overflow:hidden;flex:1">
                 <div class="chat-thread-name" style="font-weight:600;font-size:0.86rem">${esc(t.name)}</div>
-                <div class="muted chat-thread-preview" style="font-size:0.73rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.last_message?.content || "")}</div>
+                <div class="muted chat-thread-preview" style="font-size:0.73rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(this.formatMessagePreview(t.last_message))}</div>
               </div>
               ${t.unread_count ? `<span class="unread-pill">${t.unread_count}</span>` : ""}
             </div>`
@@ -1986,36 +2892,83 @@ const App = {
         this.activeChat.title = data.peer.name;
       }
       const msgs = data.messages || [];
+      this._activeHubMessages = msgs;
       const feedKey = `${chat.type}:${chat.id}:${msgs.length}:${msgs[msgs.length - 1]?.id || 0}`;
       const existingFeed = document.getElementById("hub-chat-feed");
 
       if (!silent || !existingFeed) {
+        this.chatSearchQuery = "";
         this._lastFeedKey = feedKey;
         panel.innerHTML = `
-          <div style="padding:0.8rem 1rem;border-bottom:1px solid var(--border);font-weight:700">
-            ${chat.type === "project" ? "# " : "💬 "}${esc(this.activeChat.title)}
+          <div class="chat-panel-header">
+            <span style="font-weight:700">${chat.type === "project" ? "# " : "💬 "}${esc(this.activeChat.title)}</span>
+            <div class="row-gap" style="flex-wrap:wrap">
+              ${
+                chat.type === "dm"
+                  ? `<button class="btn btn-sm" title="Audio Call" onclick="App.startCall(${chat.id}, 'audio')">📞 Call</button>
+                     <button class="btn btn-sm" title="Video Call" onclick="App.startCall(${chat.id}, 'video')">📹 Video</button>`
+                  : ""
+              }
+              <input class="input chat-search-input" type="search" placeholder="Search in chat..." value=""
+                oninput="App.setHubChatSearch(this.value)" />
+            </div>
           </div>
-          <div class="chat-messages" id="hub-chat-feed">${this.renderMessageList(msgs)}</div>
+          <div class="chat-messages" id="hub-chat-feed">${this.renderMessageList(msgs, this.chatSearchQuery)}</div>
+          <div class="typing-indicator hidden" id="hub-typing-indicator"></div>
+          <div class="chat-attach-preview hidden" id="hub-attach-preview"></div>
           <form class="chat-input-bar" onsubmit="event.preventDefault(); App.sendHubMessage(this)">
-            <input class="input" name="content" placeholder="Type a message..." style="flex:1" required />
+            <input type="file" id="hub-file-input" hidden accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.md,.csv,.xls,.xlsx,.ppt,.pptx,.zip,.json"
+              onchange="App.stageChatFile('hub', this.files[0]); this.value='';" />
+            <button class="chat-icon-btn" type="button" title="Attach image, video, document, or file"
+              onclick="document.getElementById('hub-file-input').click()">📎</button>
+            <button class="chat-icon-btn" type="button" id="hub-mic-btn" title="Record voice / audio message"
+              onclick="App.toggleVoiceRecording('hub')">🎤</button>
+            <input class="input" name="content" placeholder="Type a message or add caption..." style="flex:1"
+              oninput="App.notifyTyping('${chat.type}', ${chat.id}, this.value.trim().length > 0)" />
             <button class="btn btn-primary" type="submit">Send</button>
           </form>
         `;
         const feed = document.getElementById("hub-chat-feed");
         if (feed) feed.scrollTop = feed.scrollHeight;
+        this._renderAttachmentPreview("hub");
+        this.renderTypingIndicator();
         if (markRead) this._clearLocalThreadUnread(chat.type, chat.id);
       } else if (feedKey !== this._lastFeedKey) {
         const nearBottom =
           existingFeed.scrollHeight - existingFeed.scrollTop - existingFeed.clientHeight < 80;
         this._lastFeedKey = feedKey;
-        existingFeed.innerHTML = this.renderMessageList(msgs);
-        if (nearBottom) existingFeed.scrollTop = existingFeed.scrollHeight;
+        existingFeed.innerHTML = this.renderMessageList(msgs, this.chatSearchQuery);
+        if (nearBottom && !this.chatSearchQuery) existingFeed.scrollTop = existingFeed.scrollHeight;
         if (markRead) this._clearLocalThreadUnread(chat.type, chat.id);
       }
     } catch (err) {
       if (!silent) {
         panel.innerHTML = `<div style="padding:1.2rem" class="muted">${esc(err.message)}</div>`;
       }
+    }
+  },
+
+  setChatSidebarFilter(q) {
+    this.chatSidebarFilter = q || "";
+    const sidebar = document.getElementById("hub-chat-sidebar");
+    if (sidebar) {
+      sidebar.innerHTML = this._renderChatSidebarContent(
+        this.chatThreads.projectThreads,
+        this.chatThreads.dmThreads
+      );
+      const filterEl = sidebar.querySelector("input[type='search']");
+      if (filterEl) {
+        filterEl.focus();
+        filterEl.setSelectionRange(filterEl.value.length, filterEl.value.length);
+      }
+    }
+  },
+
+  setHubChatSearch(q) {
+    this.chatSearchQuery = q || "";
+    const feed = document.getElementById("hub-chat-feed");
+    if (feed) {
+      feed.innerHTML = this.renderMessageList(this._activeHubMessages || [], this.chatSearchQuery);
     }
   },
 
@@ -2041,11 +2994,13 @@ const App = {
 
   async sendHubMessage(form) {
     const content = form.content.value.trim();
-    if (!content || !this.activeChat) return;
+    const file = this._pendingHubFile;
+    if ((!content && !file) || !this.activeChat) return;
     try {
+      this.notifyTyping(this.activeChat.type, this.activeChat.id, false);
       let sent;
       if (this.activeChat.type === "project") {
-        sent = await API.sendProjectMessage(this.activeChat.id, content);
+        sent = await API.sendProjectMessage(this.activeChat.id, content, file);
         this._broadcastChatMessage({
           event: "new_message",
           thread_type: "project",
@@ -2055,7 +3010,7 @@ const App = {
           message: sent.message,
         });
       } else {
-        sent = await API.sendDmMessage(this.activeChat.id, content);
+        sent = await API.sendDmMessage(this.activeChat.id, content, file);
         this._broadcastChatMessage({
           event: "new_message",
           thread_type: "dm",
@@ -2067,9 +3022,216 @@ const App = {
         });
       }
       form.content.value = "";
+      this._pendingHubFile = null;
+      this._renderAttachmentPreview("hub");
       await this.refreshHubChat(false);
       const input = document.querySelector("#hub-chat-panel input[name='content']");
       if (input) input.focus();
+    } catch (err) {
+      this.toast(err.message, true);
+    }
+  },
+
+  /* ---------------- SKILL-SWAP SCHEDULER ---------------- */
+  async renderSwaps(main) {
+    if (!this.user) {
+      main.innerHTML = `<div class="card">Sign in to propose and manage 1-on-1 Skill-Swap sessions.</div>`;
+      return;
+    }
+    let res;
+    try {
+      res = await API.listSwaps();
+    } catch (err) {
+      main.innerHTML = `<div class="card">Failed to load Skill Swaps: ${esc(err.message)}</div>`;
+      return;
+    }
+    const swaps = res.swaps || [];
+    const counts = res.counts || {};
+    this.pendingSwapsCount = counts.pending_incoming || 0;
+    const swapBadge = document.getElementById("nav-swap-badge");
+    if (swapBadge) {
+      swapBadge.textContent = this.pendingSwapsCount;
+      swapBadge.classList.toggle("hidden", this.pendingSwapsCount === 0);
+    }
+
+    const incoming = swaps.filter((s) => s.recipient_id === this.user.id && s.status === "proposed");
+    const upcoming = swaps.filter((s) => s.status === "accepted");
+    const sent = swaps.filter((s) => s.proposer_id === this.user.id && s.status === "proposed");
+    const history = swaps.filter((s) => ["completed", "declined", "cancelled"].includes(s.status));
+
+    const renderSwapCard = (s) => {
+      const iAmProposer = s.proposer_id === this.user.id;
+      const peer = iAmProposer ? s.recipient : s.proposer;
+      const iTeach = iAmProposer ? s.teach_skill : s.learn_skill;
+      const iLearn = iAmProposer ? s.learn_skill : s.teach_skill;
+      const meeting = safeUrl(s.meeting_link);
+      return `
+        <div class="card card-hover" style="margin-bottom:0.8rem">
+          <div class="row-between" style="align-items:flex-start;flex-wrap:wrap;gap:0.6rem;margin-bottom:0.55rem">
+            <div class="row-gap">
+              ${this.renderAvatarWithBadge(peer)}
+              <div>
+                <div style="font-weight:700;cursor:pointer" onclick="App.showStudentModal(${peer.id})">${esc(peer.name)}</div>
+                <div class="muted">${esc(peer.major || "Student")}</div>
+              </div>
+            </div>
+            <span class="swap-status-pill swap-${esc(s.status)}">${esc(s.status)}</span>
+          </div>
+          <div style="margin-bottom:0.5rem;font-size:0.87rem">
+            <span class="chip chip-offered">You teach: ${esc(iTeach)}</span>
+            <span style="margin:0 0.3rem">↔</span>
+            <span class="chip chip-wanted">You learn: ${esc(iLearn)}</span>
+          </div>
+          <div class="muted" style="margin-bottom:0.45rem">
+            🗓 <strong>${esc(s.scheduled_at)}</strong> · ⏱ ${s.duration_minutes} mins
+            ${meeting ? ` · 🔗 <a href="${esc(meeting)}" target="_blank" rel="noopener noreferrer">Join Link</a>` : ""}
+          </div>
+          ${s.notes ? `<div class="muted" style="margin-bottom:0.55rem">"${esc(s.notes)}"</div>` : ""}
+          <div class="row-gap" style="justify-content:flex-end;flex-wrap:wrap">
+            <button class="btn btn-sm" onclick="App.openDm(${peer.id})">Message</button>
+            ${
+              s.status === "proposed" && !iAmProposer
+                ? `<button class="btn btn-success btn-sm" onclick="App.respondSwap(${s.id}, 'accept')">Accept</button>
+                   <button class="btn btn-danger btn-sm" onclick="App.respondSwap(${s.id}, 'decline')">Decline</button>`
+                : ""
+            }
+            ${
+              s.status === "accepted"
+                ? `<button class="btn btn-success btn-sm" onclick="App.respondSwap(${s.id}, 'complete')">Mark Completed</button>
+                   <button class="btn btn-danger btn-sm" onclick="App.respondSwap(${s.id}, 'cancel')">Cancel</button>`
+                : ""
+            }
+            ${
+              s.status === "proposed" && iAmProposer
+                ? `<button class="btn btn-danger btn-sm" onclick="App.respondSwap(${s.id}, 'cancel')">Withdraw</button>`
+                : ""
+            }
+          </div>
+        </div>
+      `;
+    };
+
+    main.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">1-on-1 Skill-Swap Scheduler</h1>
+          <p class="page-subtitle">Schedule focused teaching &amp; learning sessions with complementary peers (${counts.completed || 0} completed).</p>
+        </div>
+        <button class="btn btn-primary" onclick="App.showProposeSwapModal()">+ Propose Skill Swap</button>
+      </div>
+
+      <div class="grid-2">
+        <div>
+          <h3 style="margin-top:0">Incoming Swap Proposals (${incoming.length})</h3>
+          ${incoming.length ? incoming.map(renderSwapCard).join("") : `<div class="card muted" style="margin-bottom:1rem">No incoming swap proposals right now.</div>`}
+
+          <h3 style="margin-top:1.2rem">Sent Proposals (${sent.length})</h3>
+          ${sent.length ? sent.map(renderSwapCard).join("") : `<div class="card muted">No outgoing proposals pending.</div>`}
+        </div>
+        <div>
+          <h3 style="margin-top:0">Upcoming Accepted Swaps (${upcoming.length})</h3>
+          ${upcoming.length ? upcoming.map(renderSwapCard).join("") : `<div class="card muted" style="margin-bottom:1rem">No upcoming scheduled sessions yet.</div>`}
+
+          <h3 style="margin-top:1.2rem">Completed &amp; Past Swaps (${history.length})</h3>
+          ${history.length ? history.map(renderSwapCard).join("") : `<div class="card muted">Completed swaps will appear here.</div>`}
+        </div>
+      </div>
+    `;
+  },
+
+  showProposeSwapModal(recipientId = "", teachDefault = "", learnDefault = "") {
+    if (!this.user) {
+      this.showAuthModal("login");
+      return;
+    }
+    const peers = this.students.filter((s) => s.id !== this.user.id);
+    const defaultTeach = teachDefault || this.user.offered_skills?.[0]?.name || "";
+    const defaultLearn = learnDefault || this.user.wanted_skills?.[0]?.name || "";
+    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const pad2 = (n) => String(n).padStart(2, "0");
+    const defaultDateTime = `${tomorrow.getFullYear()}-${pad2(tomorrow.getMonth() + 1)}-${pad2(tomorrow.getDate())}T14:00`;
+    this.openModal(`
+      <div class="row-between" style="margin-bottom:0.8rem">
+        <h2 style="margin:0">Propose a 1-on-1 Skill Swap</h2>
+        <button class="btn btn-sm" onclick="App.closeModal()">✕</button>
+      </div>
+      <form onsubmit="event.preventDefault(); App.submitProposeSwap(this)">
+        <div class="form-group">
+          <label class="form-label">Swap Partner</label>
+          <select class="select w-full" name="recipient_id" required>
+            <option value="">Select a student...</option>
+            ${peers
+              .map(
+                (p) =>
+                  `<option value="${p.id}" ${Number(recipientId) === p.id ? "selected" : ""}>${esc(p.name)} (${esc(p.major)})</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+        <div class="grid-2" style="gap:0.7rem">
+          <div class="form-group">
+            <label class="form-label">Skill You Will Teach</label>
+            <input class="input w-full" name="teach_skill" value="${esc(defaultTeach)}" placeholder="e.g. React" required />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Skill You Want to Learn</label>
+            <input class="input w-full" name="learn_skill" value="${esc(defaultLearn)}" placeholder="e.g. PyTorch" required />
+          </div>
+        </div>
+        <div class="grid-2" style="gap:0.7rem">
+          <div class="form-group">
+            <label class="form-label">Date &amp; Time</label>
+            <input class="input w-full" name="scheduled_at" type="datetime-local" value="${defaultDateTime}" required />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Duration (minutes)</label>
+            <input class="input w-full" name="duration_minutes" type="number" min="15" max="180" value="45" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Meeting Link (optional)</label>
+          <input class="input w-full" name="meeting_link" placeholder="https://meet.google.com/..." />
+        </div>
+        <div class="form-group">
+          <label class="form-label">Session Notes / Agenda</label>
+          <textarea class="textarea w-full" name="notes" rows="2" placeholder="What would you like to cover?"></textarea>
+        </div>
+        <button class="btn btn-primary w-full" type="submit">Send Swap Proposal</button>
+      </form>
+    `);
+  },
+
+  async submitProposeSwap(form) {
+    try {
+      await API.createSwap({
+        recipient_id: Number(form.recipient_id.value),
+        teach_skill: form.teach_skill.value,
+        learn_skill: form.learn_skill.value,
+        scheduled_at: form.scheduled_at.value.replace("T", " "),
+        duration_minutes: Number(form.duration_minutes.value || 45),
+        meeting_link: form.meeting_link.value,
+        notes: form.notes.value,
+      });
+      this.closeModal();
+      this.toast("Skill-Swap proposal sent!");
+      this.refreshSwapCount();
+      this.refreshNotifications();
+      if (this.view === "swaps") this.renderSwaps(document.getElementById("main-content"));
+    } catch (err) {
+      this.toast(err.message, true);
+    }
+  },
+
+  async respondSwap(swapId, decision) {
+    try {
+      await API.respondSwap(swapId, decision);
+      this.toast(`Skill Swap updated (${decision})`);
+      await Promise.all([
+        this.refreshSwapCount(),
+        this.refreshNotifications(),
+        this.refreshUser(),
+      ]);
+      this.renderSwaps(document.getElementById("main-content"));
     } catch (err) {
       this.toast(err.message, true);
     }
@@ -2105,8 +3267,26 @@ const App = {
       </div>
 
       <div class="grid-2">
-        <div class="card">
-          <h3 style="margin-top:0">Edit Profile &amp; Skills</h3>
+        <div style="display:flex;flex-direction:column;gap:1rem">
+          <div class="card">
+            <h3 style="margin-top:0">Profile Photo</h3>
+            <div class="row-gap" style="flex-wrap:wrap">
+              ${this.renderAvatarWithBadge(u, "avatar-lg")}
+              <div style="flex:1;min-width:180px">
+                <div class="muted" style="margin-bottom:0.5rem">Upload a JPG, PNG, GIF, or WEBP photo (max 2 MB). ${u.completed_swaps ? `· <strong>${u.completed_swaps} Skill Swaps completed</strong>` : ""}</div>
+                <div class="row-gap" style="flex-wrap:wrap">
+                  <label class="btn btn-sm" style="cursor:pointer">
+                    Upload Photo
+                    <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden onchange="App.uploadAvatarFile(this)" />
+                  </label>
+                  ${u.avatar_url ? `<button class="btn btn-danger btn-sm" type="button" onclick="App.removeAvatar()">Remove</button>` : ""}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 style="margin-top:0">Edit Profile &amp; Skills</h3>
           <form onsubmit="event.preventDefault(); App.saveProfile(this)">
             <div class="grid-2" style="gap:0.7rem">
               <div class="form-group">
@@ -2175,6 +3355,28 @@ const App = {
             </div>
             <button class="btn btn-primary" type="submit">Save Profile &amp; Recalculate Matches</button>
           </form>
+          </div>
+
+          <div class="card">
+            <h3 style="margin-top:0">Account Security &amp; Password</h3>
+            <form onsubmit="event.preventDefault(); App.submitChangePassword(this)">
+              <div class="form-group">
+                <label class="form-label">Current Password</label>
+                <input class="input w-full" type="password" name="current_password" required />
+              </div>
+              <div class="grid-2" style="gap:0.7rem">
+                <div class="form-group">
+                  <label class="form-label">New Password</label>
+                  <input class="input w-full" type="password" name="new_password" minlength="4" required />
+                </div>
+                <div class="form-group">
+                  <label class="form-label">Confirm New Password</label>
+                  <input class="input w-full" type="password" name="confirm_password" minlength="4" required />
+                </div>
+              </div>
+              <button class="btn btn-primary btn-sm" type="submit">Update Password</button>
+            </form>
+          </div>
         </div>
 
         <div style="display:flex;flex-direction:column;gap:1rem">
@@ -2384,6 +3586,47 @@ const App = {
     `;
   },
 
+  async uploadAvatarFile(input) {
+    const file = input?.files?.[0];
+    if (!file) return;
+    try {
+      await API.uploadAvatar(file);
+      await this.refreshUser();
+      this.toast("Profile photo updated!");
+      this.render();
+    } catch (err) {
+      this.toast(err.message, true);
+    }
+  },
+
+  async removeAvatar() {
+    try {
+      await API.deleteAvatar();
+      await this.refreshUser();
+      this.toast("Profile photo removed");
+      this.render();
+    } catch (err) {
+      this.toast(err.message, true);
+    }
+  },
+
+  async submitChangePassword(form) {
+    const current_password = form.current_password.value;
+    const new_password = form.new_password.value;
+    const confirm_password = form.confirm_password.value;
+    if (new_password !== confirm_password) {
+      this.toast("New passwords do not match", true);
+      return;
+    }
+    try {
+      await API.changePassword({ current_password, new_password });
+      form.reset();
+      this.toast("Password updated successfully!");
+    } catch (err) {
+      this.toast(err.message, true);
+    }
+  },
+
   /* ---------------- SEPARATE PAGE: MY CURRENT / ACCEPTED PROJECTS ---------------- */
   async renderMyProjects(main) {
     if (!this.user) {
@@ -2568,7 +3811,7 @@ const App = {
             : ""
         }
         <p style="font-size:0.9rem;color:#334155">${esc(s.bio)}</p>
-        <div class="muted" style="margin-bottom:0.8rem">Availability: <strong>${s.availability_hours} hrs/week</strong></div>
+        <div class="muted" style="margin-bottom:0.8rem">Availability: <strong>${s.availability_hours} hrs/week</strong> · Skill Swaps Completed: <strong>${s.completed_swaps || 0}</strong></div>
         ${this.renderContactDetails(s)}
         <div style="margin-bottom:0.7rem">
           <div class="form-label">Skills Offered</div>
@@ -2602,10 +3845,13 @@ const App = {
                  .join("")}`
             : ""
         }
-        <div class="row-gap" style="justify-content:flex-end;margin-top:1rem">
+        <div class="row-gap" style="justify-content:flex-end;margin-top:1rem;flex-wrap:wrap">
           ${
             this.user && this.user.id !== s.id
-              ? `<button class="btn btn-primary" onclick="App.closeModal(); App.openDm(${s.id})">Send Message</button>`
+              ? `<button class="btn" onclick="App.closeModal(); App.startCall(${s.id}, 'audio')">📞 Call</button>
+                 <button class="btn" onclick="App.closeModal(); App.startCall(${s.id}, 'video')">📹 Video</button>
+                 <button class="btn" onclick="App.closeModal(); App.showProposeSwapModal(${s.id})">Schedule Skill Swap</button>
+                 <button class="btn btn-primary" onclick="App.closeModal(); App.openDm(${s.id})">Send Message</button>`
               : ""
           }
         </div>
@@ -2935,6 +4181,15 @@ window.addEventListener("focus", () => App.onTabBecameActive());
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) App.onTabBecameActive();
 });
-window.addEventListener("beforeunload", () => App.stopChatStream());
+window.addEventListener("beforeunload", () => {
+  if (App.activeCall) App.hangupCall();
+  App.stopChatStream();
+});
+document.addEventListener("click", (e) => {
+  const wrap = document.getElementById("notif-bell-wrap");
+  if (App.notifDropdownOpen && wrap && !wrap.contains(e.target)) {
+    App.closeNotifDropdown();
+  }
+});
 
 window.addEventListener("DOMContentLoaded", () => App.init());

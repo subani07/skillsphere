@@ -27,6 +27,10 @@
         <button class="nav-btn active" data-view="matchmaker" onclick="App.navigate('matchmaker')">Smart Match</button>
         <button class="nav-btn" data-view="marketplace" onclick="App.navigate('marketplace')">Projects</button>
         <button class="nav-btn" data-view="students" onclick="App.navigate('students')">Students</button>
+        <button class="nav-btn" data-view="swaps" onclick="App.navigate('swaps')">
+          Skill Swaps
+          <span class="badge-dot hidden" id="nav-swap-badge">0</span>
+        </button>
         <button class="nav-btn" data-view="messages" onclick="App.navigate('messages')">
           Chat
           <span class="badge-dot hidden" id="nav-chat-badge">0</span>
@@ -37,8 +41,17 @@
         </button>
       </nav>
 
-      <div class="topbar-right" id="auth-controls">
-        <!-- Populated by JS -->
+      <div class="topbar-right">
+        <div class="notif-bell-wrap hidden" id="notif-bell-wrap">
+          <button class="notif-bell-btn" id="notif-bell-btn" onclick="App.toggleNotifDropdown(event)" title="Notifications">
+            🔔
+            <span class="notif-bell-badge hidden" id="notif-bell-badge">0</span>
+          </button>
+          <div class="notif-dropdown hidden" id="notif-dropdown"></div>
+        </div>
+        <div class="row-gap" id="auth-controls">
+          <!-- Populated by JS -->
+        </div>
       </div>
     </header>
 
@@ -55,6 +68,9 @@
   <div id="modal-root" class="modal-backdrop hidden" onclick="if(event.target === this) App.closeModal()">
     <div class="modal-card" id="modal-body"></div>
   </div>
+
+  <!-- WebRTC Call Overlay -->
+  <div id="call-root" class="call-overlay-backdrop hidden"></div>
 
   <script src="/static/js/api.js"></script>
   <script src="/static/js/app.js"></script>
