@@ -22,6 +22,25 @@ function safeUrl(raw) {
   return "";
 }
 
+function svgIcon(name, cls = "ui-ico") {
+  const paths = {
+    phone: `<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/>`,
+    phoneOff: `<path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="23" y1="1" x2="1" y2="23"/>`,
+    video: `<polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>`,
+    camOff: `<path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10"/><line x1="1" y1="1" x2="23" y2="23"/>`,
+    mic: `<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>`,
+    micOff: `<line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>`,
+    paperclip: `<path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>`,
+    stop: `<rect x="6" y="6" width="12" height="12" rx="2"/>`,
+    doc: `<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>`,
+    file: `<path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/>`,
+    chat: `<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>`,
+    mail: `<path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/>`,
+    send: `<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>`,
+  };
+  return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.file}</svg>`;
+}
+
 const App = {
   user: null,
   skills: [],
@@ -646,7 +665,7 @@ const App = {
             </div>
           </div>
           <span class="chip" style="background:rgba(255,255,255,0.12);color:#fff;border-color:transparent">
-            ${c.callType === "video" ? "📹 Video" : "📞 Audio"}
+            ${c.callType === "video" ? `${svgIcon("video")} Video` : `${svgIcon("phone")} Audio`}
           </span>
         </div>
 
@@ -665,23 +684,23 @@ const App = {
         <div class="call-controls">
           ${
             c.status === "ringing" && c.direction === "incoming"
-              ? `<button class="call-btn-circle call-btn-accept" onclick="App.acceptIncomingCall()">📞 Accept</button>
+              ? `<button class="call-btn-circle call-btn-accept" onclick="App.acceptIncomingCall()">${svgIcon("phone")} Accept</button>
                  <button class="call-btn-circle call-btn-end" onclick="App.declineIncomingCall()">✕ Decline</button>`
               : `${
                    c.status === "active"
                      ? `<button class="call-btn-circle call-btn-neutral ${c.muted ? "active" : ""}" onclick="App.toggleCallMute()">
-                          ${c.muted ? "🔇 Unmute" : "🎙️ Mute"}
+                          ${c.muted ? `${svgIcon("micOff")} Unmute` : `${svgIcon("mic")} Mute`}
                         </button>`
                      : ""
                  }
                  ${
                    c.status === "active" && c.callType === "video"
                      ? `<button class="call-btn-circle call-btn-neutral ${c.camOff ? "active" : ""}" onclick="App.toggleCallCamera()">
-                          ${c.camOff ? "📷 Camera On" : "📷 Camera Off"}
+                          ${c.camOff ? `${svgIcon("video")} Camera On` : `${svgIcon("camOff")} Camera Off`}
                         </button>`
                      : ""
                  }
-                 <button class="call-btn-circle call-btn-end" onclick="App.hangupCall()">📵 End Call</button>`
+                 <button class="call-btn-circle call-btn-end" onclick="App.hangupCall()">${svgIcon("phoneOff")} End Call</button>`
           }
         </div>
       </div>
@@ -961,13 +980,13 @@ const App = {
       const existing = wrap.querySelector(".wa-badge");
       if (count > 0) {
         if (existing) {
-          existing.textContent = `💬 ${count}`;
+          existing.textContent = String(count);
           existing.title = `${count} unread message(s) — click to open`;
         } else {
           const badge = document.createElement("span");
           badge.className = "wa-badge";
           badge.title = `${count} unread message(s) — click to open`;
-          badge.textContent = `💬 ${count}`;
+          badge.textContent = String(count);
           badge.onclick = (e) => {
             e.stopPropagation();
             this.openDm(uid);
@@ -1009,7 +1028,7 @@ const App = {
         <div class="${cls}" style="background:${esc(u.avatar_color || "#4f46e5")}">${inner}</div>
         ${
           count > 0
-            ? `<span class="wa-badge" title="${count} unread message(s) — click to open" onclick="event.stopPropagation(); App.openDm(${u.id})">💬 ${count}</span>`
+            ? `<span class="wa-badge" title="${count} unread message(s) — click to open" onclick="event.stopPropagation(); App.openDm(${u.id})">${count}</span>`
             : ""
         }
       </div>
@@ -2181,9 +2200,9 @@ const App = {
           <input type="file" id="ws-file-input" hidden accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.md,.csv,.xls,.xlsx,.ppt,.pptx,.zip,.json"
             onchange="App.stageChatFile('ws', this.files[0]); this.value='';" />
           <button class="chat-icon-btn" type="button" title="Attach image, video, document, or file"
-            onclick="document.getElementById('ws-file-input').click()">📎</button>
+            onclick="document.getElementById('ws-file-input').click()">${svgIcon("paperclip")}</button>
           <button class="chat-icon-btn" type="button" id="ws-mic-btn" title="Record voice / audio message"
-            onclick="App.toggleVoiceRecording('ws')">🎤</button>
+            onclick="App.toggleVoiceRecording('ws')">${svgIcon("mic")}</button>
           <input class="input" name="content" placeholder="Message or add caption..." style="flex:1"
             oninput="App.notifyTyping('project', ${p.id}, this.value.trim().length > 0)" />
           <button class="btn btn-primary" type="submit">Send</button>
@@ -2258,8 +2277,8 @@ const App = {
     if (!m) return "";
     if (m.content) return m.content;
     if (!m.attachment_url) return "";
-    const icons = { image: "🖼", video: "🎬", audio: "🎤", document: "📄", file: "📎" };
-    return `${icons[m.attachment_type] || "📎"} ${m.attachment_name || "Attachment"}`;
+    const labels = { image: "[Image]", video: "[Video]", audio: "[Audio]", document: "[Doc]", file: "[File]" };
+    return `${labels[m.attachment_type] || "[File]"} ${m.attachment_name || "Attachment"}`;
   },
 
   renderAttachment(m) {
@@ -2287,11 +2306,11 @@ const App = {
           <audio class="msg-att-audio" controls preload="metadata" src="${url}"></audio>
         </div>`;
     }
-    const icon = m.attachment_type === "document" ? "📄" : "📦";
+    const icon = m.attachment_type === "document" ? svgIcon("doc") : svgIcon("file");
     return `
       <div class="msg-attachment">
         <a class="msg-att-doc" href="${url}" download="${name}" target="_blank" rel="noopener noreferrer">
-          <span style="font-size:1.15rem">${icon}</span>
+          <span style="display:inline-flex;align-items:center">${icon}</span>
           <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
             <strong style="display:block;overflow:hidden;text-overflow:ellipsis">${name}</strong>
             ${size ? `<span class="muted" style="font-size:0.72rem">${size} · Download</span>` : `<span class="muted" style="font-size:0.72rem">Download</span>`}
@@ -2329,8 +2348,8 @@ const App = {
     const sizeStr = this.formatFileSize(file.size);
     box.classList.remove("hidden");
     box.innerHTML = `
-      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-        📎 <strong>${esc(file.name)}</strong>${sizeStr ? ` <span class="muted">(${sizeStr})</span>` : ""}
+      <span style="display:inline-flex;align-items:center;gap:0.35rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+        ${svgIcon("paperclip")} <strong>${esc(file.name)}</strong>${sizeStr ? ` <span class="muted">(${sizeStr})</span>` : ""}
       </span>
       <button type="button" class="btn btn-sm" style="padding:0.15rem 0.5rem" onclick="App.clearStagedChatFile('${target}')">✕</button>
     `;
@@ -2342,7 +2361,7 @@ const App = {
       return;
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
-      this.toast("Voice recording is not supported in this browser — attach an audio file via 📎 instead.", true);
+      this.toast("Voice recording is not supported in this browser — attach an audio file instead.", true);
       return;
     }
     try {
@@ -2358,7 +2377,7 @@ const App = {
       const updateBtn = () => {
         if (micBtn) {
           micBtn.classList.add("recording");
-          micBtn.textContent = `⏹ ${this._recSeconds}s`;
+          micBtn.innerHTML = `${svgIcon("stop")} <span>${this._recSeconds}s</span>`;
         }
       };
       updateBtn();
@@ -2376,7 +2395,7 @@ const App = {
         stream.getTracks().forEach((tr) => tr.stop());
         if (micBtn) {
           micBtn.classList.remove("recording");
-          micBtn.textContent = "🎤";
+          micBtn.innerHTML = svgIcon("mic");
         }
         const blobType = recorder.mimeType || "audio/webm";
         const ext = blobType.includes("ogg") ? "ogg" : "webm";
@@ -2598,10 +2617,10 @@ const App = {
                 <div class="muted" style="font-size:0.75rem;font-weight:600;margin-bottom:0.25rem">Wants to Learn:</div>
                 <div class="chip-list">${s.wanted_skills.map((sk) => `<span class="chip chip-wanted">${esc(sk.name)}</span>`).join("")}</div>
               </div>
-              <div class="muted" style="font-size:0.77rem;margin-bottom:0.65rem;word-break:break-word">
-                <div>✉ <a href="mailto:${esc(s.email)}">${esc(s.email)}</a></div>
-                ${s.phone ? `<div>📞 ${esc(s.phone)}</div>` : ""}
-                ${s.discord_handle ? `<div>💬 ${esc(s.discord_handle)}</div>` : ""}
+              <div class="muted" style="font-size:0.77rem;margin-bottom:0.65rem;word-break:break-word;display:grid;gap:0.2rem">
+                <div class="row-gap" style="gap:0.35rem">${svgIcon("mail")} <a href="mailto:${esc(s.email)}">${esc(s.email)}</a></div>
+                ${s.phone ? `<div class="row-gap" style="gap:0.35rem">${svgIcon("phone")} ${esc(s.phone)}</div>` : ""}
+                ${s.discord_handle ? `<div class="row-gap" style="gap:0.35rem">${svgIcon("chat")} ${esc(s.discord_handle)}</div>` : ""}
               </div>
             </div>
             <div class="row-between" style="border-top:1px solid var(--border);padding-top:0.7rem;flex-wrap:wrap;gap:0.4rem">
@@ -2901,12 +2920,12 @@ const App = {
         this._lastFeedKey = feedKey;
         panel.innerHTML = `
           <div class="chat-panel-header">
-            <span style="font-weight:700">${chat.type === "project" ? "# " : "💬 "}${esc(this.activeChat.title)}</span>
-            <div class="row-gap" style="flex-wrap:wrap">
+            <span class="row-gap" style="font-weight:700;gap:0.4rem">${chat.type === "project" ? "#" : svgIcon("chat")} ${esc(this.activeChat.title)}</span>
+            <div class="row-gap chat-header-actions" style="flex-wrap:wrap">
               ${
                 chat.type === "dm"
-                  ? `<button class="btn btn-sm" title="Audio Call" onclick="App.startCall(${chat.id}, 'audio')">📞 Call</button>
-                     <button class="btn btn-sm" title="Video Call" onclick="App.startCall(${chat.id}, 'video')">📹 Video</button>`
+                  ? `<button class="btn btn-sm" title="Audio Call" onclick="App.startCall(${chat.id}, 'audio')">${svgIcon("phone")} Call</button>
+                     <button class="btn btn-sm" title="Video Call" onclick="App.startCall(${chat.id}, 'video')">${svgIcon("video")} Video</button>`
                   : ""
               }
               <input class="input chat-search-input" type="search" placeholder="Search in chat..." value=""
@@ -2920,9 +2939,9 @@ const App = {
             <input type="file" id="hub-file-input" hidden accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.md,.csv,.xls,.xlsx,.ppt,.pptx,.zip,.json"
               onchange="App.stageChatFile('hub', this.files[0]); this.value='';" />
             <button class="chat-icon-btn" type="button" title="Attach image, video, document, or file"
-              onclick="document.getElementById('hub-file-input').click()">📎</button>
+              onclick="document.getElementById('hub-file-input').click()">${svgIcon("paperclip")}</button>
             <button class="chat-icon-btn" type="button" id="hub-mic-btn" title="Record voice / audio message"
-              onclick="App.toggleVoiceRecording('hub')">🎤</button>
+              onclick="App.toggleVoiceRecording('hub')">${svgIcon("mic")}</button>
             <input class="input" name="content" placeholder="Type a message or add caption..." style="flex:1"
               oninput="App.notifyTyping('${chat.type}', ${chat.id}, this.value.trim().length > 0)" />
             <button class="btn btn-primary" type="submit">Send</button>
@@ -3805,7 +3824,7 @@ const App = {
         ${
           unreadFromPeer > 0
             ? `<div class="wa-profile-banner">
-                 <span><strong>💬 ${unreadFromPeer} unread message${unreadFromPeer > 1 ? "s" : ""}</strong> from ${esc(s.name)}</span>
+                 <span class="row-gap" style="gap:0.4rem">${svgIcon("chat")} <strong>${unreadFromPeer} unread message${unreadFromPeer > 1 ? "s" : ""}</strong> from ${esc(s.name)}</span>
                  <button class="btn btn-success btn-sm" onclick="App.closeModal(); App.openDm(${s.id})">Open Chat</button>
                </div>`
             : ""
@@ -3848,8 +3867,8 @@ const App = {
         <div class="row-gap" style="justify-content:flex-end;margin-top:1rem;flex-wrap:wrap">
           ${
             this.user && this.user.id !== s.id
-              ? `<button class="btn" onclick="App.closeModal(); App.startCall(${s.id}, 'audio')">📞 Call</button>
-                 <button class="btn" onclick="App.closeModal(); App.startCall(${s.id}, 'video')">📹 Video</button>
+              ? `<button class="btn" onclick="App.closeModal(); App.startCall(${s.id}, 'audio')">${svgIcon("phone")} Call</button>
+                 <button class="btn" onclick="App.closeModal(); App.startCall(${s.id}, 'video')">${svgIcon("video")} Video</button>
                  <button class="btn" onclick="App.closeModal(); App.showProposeSwapModal(${s.id})">Schedule Skill Swap</button>
                  <button class="btn btn-primary" onclick="App.closeModal(); App.openDm(${s.id})">Send Message</button>`
               : ""
