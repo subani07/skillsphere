@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SkillSphere — Student Collaboration &amp; Project Marketplace</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" onclick="App.navigate('matchmaker')">
+          <div class="brand-logo">SS</div>
+          <div>
+            <div class="brand-name">SkillSphere</div>
+            <div class="brand-sub">Student Project Marketplace</div>
+          </div>
+        </div>
+      </div>
+
+      <nav class="topnav" id="main-nav">
+        <button class="nav-btn active" data-view="matchmaker" onclick="App.navigate('matchmaker')">Smart Match</button>
+        <button class="nav-btn" data-view="marketplace" onclick="App.navigate('marketplace')">Projects</button>
+        <button class="nav-btn" data-view="students" onclick="App.navigate('students')">Students</button>
+        <button class="nav-btn" data-view="messages" onclick="App.navigate('messages')">
+          Chat
+          <span class="badge-dot hidden" id="nav-chat-badge">0</span>
+        </button>
+        <button class="nav-btn" data-view="profile" onclick="App.navigate('profile')">
+          My Profile
+          <span class="badge-dot hidden" id="nav-invite-badge">0</span>
+        </button>
+      </nav>
+
+      <div class="topbar-right" id="auth-controls">
+        <!-- Populated by JS -->
+      </div>
+    </header>
+
+    <!-- Main Container -->
+    <main class="main-container" id="main-content">
+      <div class="loading-state">Loading SkillSphere...</div>
+    </main>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- Modal Backdrop -->
+  <div id="modal-root" class="modal-backdrop hidden" onclick="if(event.target === this) App.closeModal()">
+    <div class="modal-card" id="modal-body"></div>
+  </div>
+
+  <script src="/static/js/api.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
